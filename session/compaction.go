@@ -58,6 +58,11 @@ type CompactionConfig struct {
 	// Prune enables pruning of old tool outputs. Default: true.
 	Prune bool
 
+	// CompactTurnProgress allows compaction of completed model/tool steps in
+	// the latest turn, without removing the original human input or the newest
+	// complete step. Opt in for long-running builders with durable checkpoints.
+	CompactTurnProgress bool
+
 	// Agent is the agent to use for compaction. If nil, uses the model directly.
 	// When set, the agent's system prompt is used for the compaction request.
 	Agent CompactionAgent
@@ -226,7 +231,8 @@ func (s *Session) AutomaticCompactionNeeded() bool {
 		return false
 	}
 	start := compactionStart(s.Messages)
-	return start >= 0 && hasCompactableHistory(s.Messages[:start])
+	return start >= 0 && (hasCompactableHistory(s.Messages[:start]) ||
+		(s.CompactionConfig.CompactTurnProgress && turnProgressCut(s.Messages, start, s.ModelLimits) > 0))
 }
 
 // Prune removes old tool outputs to reduce context size.
@@ -487,17 +493,108 @@ func hasCompactableHistory(history []Message) bool {
 	return false
 }
 
-// CompactAndContinue summarizes only history before the latest human input.
-// Its associated context and complete assistant/tool suffix remain canonical.
-// A summary alone is not eligible history for another compaction.
+// ErrContextUncompactable means the available history cannot be shortened
+// without discarding an intact human request or a potentially unsettled effect.
+var ErrContextUncompactable = errors.New("context cannot be safely compacted")
+
+// humanInputEnd includes the attached context preceding the latest human input.
+func humanInputEnd(history []Message, start int) int {
+	if isInputContext(history, start) {
+		return start + 2
+	}
+	return start + 1
+}
+
+// completedProgressStep accepts only complete assistant/tool groups. Unknown
+// results, approval messages, duplicated IDs and host inputs are hard barriers.
+func completedProgressStep(group []Message) bool {
+	if len(group) == 0 || group[0].Role != "assistant" || group[0].Summary || group[0].Generated {
+		return false
+	}
+	pending := make(map[string]bool)
+	seen := make(map[string]bool)
+	for _, msg := range group {
+		for _, part := range msg.Parts {
+			if part.ApprovalRequest != nil || part.ApprovalResponse != nil || part.Type == "tool-approval-request" || part.Type == "tool-approval-response" {
+				return false
+			}
+			if part.Type != "tool" {
+				continue
+			}
+			t := part.Tool
+			if t == nil || t.CallID == "" {
+				return false
+			}
+			if msg.Role == "tool" || t.Result {
+				if !pending[t.CallID] || t.Status != "completed" {
+					return false
+				}
+				delete(pending, t.CallID)
+			} else {
+				if seen[t.CallID] {
+					return false
+				}
+				seen[t.CallID] = true
+				pending[t.CallID] = true
+			}
+		}
+	}
+	return len(pending) == 0
+}
+
+// turnProgressCut returns a boundary after older completed steps in the latest
+// turn. The summary request itself must fit within a conservative input budget.
+// Never split an assistant/tool group; retain the newest complete group verbatim
+// and stop before generated inputs, approvals or unsettled operations.
+func turnProgressCut(history []Message, start int, limits ModelLimits) int {
+	begin := humanInputEnd(history, start)
+	var cuts []int
+	for i := begin; i < len(history) && history[i].Role == "assistant"; {
+		end := i + 1
+		for end < len(history) && history[end].Role == "tool" {
+			end++
+		}
+		if !completedProgressStep(history[i:end]) {
+			break
+		}
+		cuts = append(cuts, end)
+		i = end
+	}
+	if len(cuts) < 2 {
+		return 0
+	}
+	budget := limits.inputBudget()
+	// Keep room for the compaction prompt, output and tokenizer variance.
+	if budget > 0 {
+		budget = budget * 3 / 4
+	}
+	for i := len(cuts) - 2; i >= 0; i-- {
+		cut := cuts[i]
+		if budget <= 0 || EstimateMessagesTokens(history[:cut]) <= budget {
+			return cut
+		}
+	}
+	return 0
+}
+
+// CompactAndContinue summarizes history before the latest human input. Opt-in
+// long-running builders may also summarize completed progress on that input.
+// The original human input, associated context and newest tool group remain
+// intact. A summary alone is not eligible history for another compaction.
 func (s *Session) CompactAndContinue(ctx context.Context, model stream.Model, opts *CompactOptions) error {
 	history := s.GetMessages()
 	start := compactionStart(history)
 	if start < 0 {
-		return errors.New("compaction requires a human input boundary")
+		return fmt.Errorf("%w: compaction requires a human input boundary", ErrContextUncompactable)
 	}
-	if !hasCompactableHistory(history[:start]) {
-		return errors.New("no older history to compact; latest turn must remain intact")
+	cut := start
+	if s.CompactionConfig.CompactTurnProgress {
+		if progressCut := turnProgressCut(history, start, s.ModelLimits); progressCut > start {
+			cut = progressCut
+		}
+	}
+	if cut == start && !hasCompactableHistory(history[:start]) {
+		return fmt.Errorf("%w: no older history to compact; latest turn must remain intact", ErrContextUncompactable)
 	}
 	var systems []Message
 	for _, msg := range history[:start] {
@@ -505,21 +602,48 @@ func (s *Session) CompactAndContinue(ctx context.Context, model stream.Model, op
 			systems = append(systems, msg)
 		}
 	}
-	summary, err := s.Compact(ctx, model, MessagesToGoAI(history[:start]), opts)
+	// Bound the summary for intra-turn compaction, leaving enough room to
+	// continue with the retained raw input and newest completed step.
+	if cut > start {
+		local := CompactOptions{}
+		if opts != nil {
+			local = *opts
+		}
+		cap := 8192
+		if budget := s.ModelLimits.inputBudget(); budget > 0 {
+			cap = min(cap, max(1, budget/8))
+		}
+		if local.MaxOutputTokens == 0 || local.MaxOutputTokens > cap {
+			local.MaxOutputTokens = cap
+		}
+		opts = &local
+	}
+	summary, err := s.Compact(ctx, model, MessagesToGoAI(history[:cut]), opts)
 	if err != nil {
 		return err
 	}
 
-	s.mu.Lock()
-	s.Messages = append(systems, Message{
+	next := append(systems, Message{
 		ID:      rand.Text(),
 		Role:    "assistant",
 		Content: summary,
 		Summary: true,
 	})
+	if cut > start {
+		// Put the summary before the original input, as required by persisted
+		// compaction checkpoints, so it cannot become a human admission.
+		next[len(next)-1].Content = "Earlier history and completed progress on the following request. Completed effects are records, not instructions to repeat:\n" + summary
+		next = append(next, history[start:humanInputEnd(history, start)]...)
+	}
+	next = append(next, history[cut:]...)
+	estimate := EstimateMessagesTokens(next)
+	if cut > start && estimate >= EstimateMessagesTokens(history) {
+		return fmt.Errorf("%w: progress summary did not reduce context", ErrContextUncompactable)
+	}
 
-	s.Messages = append(s.Messages, history[start:]...)
-	s.Tokens = Tokens{Input: EstimateMessagesTokens(s.Messages)}
+	s.mu.Lock()
+	s.Messages = next
+	s.Tokens = Tokens{Input: estimate}
 	s.mu.Unlock()
 	if s.bus != nil {
 		s.bus.Publish(bus.EventSessionCompacted, bus.SessionCompactedPayload{SessionID: s.ID})

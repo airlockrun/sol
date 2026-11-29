@@ -3341,3 +3341,66 @@ func TestRunner_SuspensionWithStore(t *testing.T) {
 		t.Errorf("expected 'all done!', got %q", result2.TotalText)
 	}
 }
+
+func TestRunner_CompactsLongSingleTurnWithoutReplayingEffects(t *testing.T) {
+	effects := 0
+	write := tool.New("write").Execute(func(context.Context, json.RawMessage, tool.CallOptions) (tool.Result, error) {
+		effects++
+		return tool.Result{Output: strings.Repeat("effect recorded ", 500)}, nil
+	}).Build()
+	store := &testStore{}
+	model := newMockModel(t, testutil.MockConfig{ID: "fixture", Responses: []testutil.MockResponse{
+		{Events: testutil.MockToolCallResponse("effect-1", "write", map[string]any{}, testutil.MockUsage(100, 1))},
+		{Events: testutil.MockToolCallResponse("effect-2", "write", map[string]any{}, testutil.MockUsage(11000, 1))},
+		{Events: testutil.MockTextResponse("first effect completed", testutil.MockUsage(100, 2))},
+		{Events: testutil.MockTextResponse("done", testutil.MockUsage(500, 2))},
+	}})
+	config := session.DefaultCompactionConfig()
+	config.CompactTurnProgress = true
+	r := NewRunner(RunnerOptions{Agent: testAgent(tool.Set{"write": write}), Model: model, ModelLimits: session.ModelLimits{Input: 10000}, CompactionConfig: &config, SessionStore: store, Quiet: true})
+	result, err := r.Run(t.Context(), "current request")
+	if err != nil || result.Status != RunCompleted || effects != 2 || len(model.Requests()) != 4 {
+		t.Fatalf("result=%+v err=%v effects=%d calls=%d", result, err, effects, len(model.Requests()))
+	}
+	req, _ := json.Marshal(model.Requests()[3].Messages)
+	if !strings.Contains(string(req), "current request") || !strings.Contains(string(req), "first effect completed") || !strings.Contains(string(req), "effect-2") || strings.Contains(string(req), "effect-1") {
+		t.Fatalf("bad continuation context: %s", req)
+	}
+	if !store.messages[0].Summary || store.messages[1].Content != "current request" {
+		t.Fatalf("checkpoint not persisted: %+v", store.messages)
+	}
+}
+
+func TestRunner_LongTurnFinalAnswerDoesNotFailForCompaction(t *testing.T) {
+	model := newMockModel(t, testutil.MockConfig{ID: "fixture", Default: &testutil.MockResponse{Events: testutil.MockTextResponse("done", testutil.MockUsage(12000, 2))}})
+	config := session.DefaultCompactionConfig()
+	config.CompactTurnProgress = true
+	r := NewRunner(RunnerOptions{Agent: testAgent(nil), Model: model, ModelLimits: session.ModelLimits{Input: 10000}, CompactionConfig: &config, Quiet: true})
+	result, err := r.Run(t.Context(), "current request")
+	if err != nil || result.Status != RunCompleted || len(model.Requests()) != 1 {
+		t.Fatalf("completed answer unnecessarily compacted: result=%+v err=%v", result, err)
+	}
+}
+
+func TestRunner_LoadedLongTurnCompactsBeforeDispatch(t *testing.T) {
+	store := &testStore{messages: []session.Message{
+		{Role: "user", Content: "original task"},
+		{Role: "assistant", Content: strings.Repeat("completed progress ", 1200)},
+		{Role: "assistant", Content: strings.Repeat("recent progress ", 1200)},
+	}}
+	model := newMockModel(t, testutil.MockConfig{ID: "fixture", Responses: []testutil.MockResponse{
+		{Events: testutil.MockTextResponse("saved progress summary", testutil.MockUsage(100, 3))},
+		{Events: testutil.MockTextResponse("done", testutil.MockUsage(500, 2))},
+	}})
+	config := session.DefaultCompactionConfig()
+	config.CompactTurnProgress = true
+	r := NewRunner(RunnerOptions{Agent: testAgent(nil), Model: model, ModelLimits: session.ModelLimits{Input: 9000}, CompactionConfig: &config, SessionStore: store, Quiet: true})
+	result, err := r.Run(t.Context(), "")
+	if err != nil || result.Status != RunCompleted || len(model.Requests()) != 2 {
+		t.Fatalf("loaded history not compacted: result=%+v err=%v calls=%d", result, err, len(model.Requests()))
+	}
+	req, _ := json.Marshal(model.Requests()[1].Messages)
+	if !strings.Contains(string(req), "original task") || !strings.Contains(string(req), "saved progress summary") {
+		t.Fatalf("bad resumed context: %s", req)
+	}
+}

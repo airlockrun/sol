@@ -453,6 +453,12 @@ func (r *Runner) Run(ctx context.Context, prompt string) (*RunResult, error) {
 			r.stopForSafeBoundaryError(ctx, result, err)
 			return result, err
 		}
+		if step == 0 && r.session.CompactionConfig.CompactTurnProgress {
+			if err := r.compactLoadedProgress(ctx, systemPrompt); err != nil {
+				r.stopForSafeBoundaryError(ctx, result, err)
+				return result, err
+			}
+		}
 		stepResult, err := r.runStep(ctx)
 		if err != nil {
 			// Check for suspension (permission/question needed)
@@ -526,6 +532,13 @@ func (r *Runner) Run(ctx context.Context, prompt string) (*RunResult, error) {
 		}
 		if stepResult.FinishReason == stream.FinishReasonToolCalls && r.stopForInputTokenLimit(result) {
 			return result, nil
+		}
+
+		// No next model call is needed. Do not turn a completed response into
+		// a failed turn just because the context became full on its final step.
+		if r.session.CompactionConfig.CompactTurnProgress && stepResult.FinishReason != stream.FinishReasonToolCalls && admitted == 0 {
+			result.Status = RunCompleted
+			break
 		}
 
 		// Check for context overflow and compact if needed
@@ -711,7 +724,7 @@ func (r *Runner) compactNow(ctx context.Context, systemPrompt string) (int, erro
 	r.compactionState = &CompactionState{Messages: compactedMsgs}
 	r.session.Tokens = session.Tokens{Input: session.EstimateMessagesTokens(session.FromGoAIMessages(r.messages))}
 	if r.session.ModelLimits.ExceedsInputBudget(r.session.Tokens.Input) {
-		return 0, errors.New("compacted history and intact latest turn exceed model input limit")
+		return 0, fmt.Errorf("%w: compacted history and intact latest turn exceed model input limit", session.ErrContextUncompactable)
 	}
 
 	tokensFreed := max(0, preTokens-session.EstimateMessagesTokens(r.session.GetMessages()))
@@ -738,6 +751,24 @@ func (r *Runner) modelHistory(history []session.Message) []goai.Message {
 		out = append(out, filterMessageParts(msg, r.agent.HistoryPolicy))
 	}
 	return out
+}
+
+// compactLoadedProgress avoids dispatching an already oversized loaded
+// transcript. It runs only after the host has admitted the fresh input at the
+// first safe boundary. Estimate the actual projected history, not stale
+// observations copied into a previous compaction checkpoint.
+func (r *Runner) compactLoadedProgress(ctx context.Context, systemPrompt string) error {
+	history := r.session.GetMessages()
+	r.session.Tokens = session.Tokens{Input: session.EstimateTokens(systemPrompt) + session.EstimateMessagesTokens(history)}
+	if !r.session.IsOverflow() {
+		return nil
+	}
+	r.prune()
+	if !r.session.AutomaticCompactionNeeded() {
+		return nil
+	}
+	_, err := r.compactAutomatically(ctx, systemPrompt)
+	return err
 }
 
 // compactAutomatically emits lifecycle events around an overflow-triggered
@@ -881,6 +912,12 @@ func (r *Runner) Continue(ctx context.Context, prompt string) (*RunResult, error
 			r.stopForSafeBoundaryError(ctx, result, err)
 			return result, err
 		}
+		if step == 0 && r.session.CompactionConfig.CompactTurnProgress {
+			if err := r.compactLoadedProgress(ctx, systemPrompt); err != nil {
+				r.stopForSafeBoundaryError(ctx, result, err)
+				return result, err
+			}
+		}
 		stepResult, err := r.runStep(ctx)
 		if err != nil {
 			if suspResult, ok := r.handleSuspension(err, stepResult, result); ok {
@@ -950,6 +987,13 @@ func (r *Runner) Continue(ctx context.Context, prompt string) (*RunResult, error
 		}
 		if stepResult.FinishReason == stream.FinishReasonToolCalls && r.stopForInputTokenLimit(result) {
 			return result, nil
+		}
+
+		// No next model call is needed. Do not turn a completed response into
+		// a failed turn just because the context became full on its final step.
+		if r.session.CompactionConfig.CompactTurnProgress && stepResult.FinishReason != stream.FinishReasonToolCalls && admitted == 0 {
+			result.Status = RunCompleted
+			break
 		}
 
 		if r.session.IsOverflow() {

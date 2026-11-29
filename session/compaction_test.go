@@ -443,3 +443,80 @@ func TestCompact_RejectsIncompleteSummary(t *testing.T) {
 		})
 	}
 }
+
+func TestTurnProgressCompactionPreservesHumanAndCompleteTail(t *testing.T) {
+	model := newMockModel(t, testutil.MockConfig{ID: "fixture",
+		Default: &testutil.MockResponse{Events: testutil.MockTextResponse("completed effect recorded; continue from checkpoint", testutil.MockUsage(10, 3))}})
+	config := DefaultCompactionConfig()
+	config.CompactTurnProgress = true
+	config.ContextLimit = 1000
+	s := NewWithOptions(SessionOptions{Limits: ModelLimits{Input: 20000}, CompactionConfig: &config})
+	s.Messages = []Message{
+		{ID: "context", ParentID: "human", Role: "user", Content: "immutable workspace"},
+		{ID: "human", Role: "user", Parts: []Part{{Type: "text", Text: "original human request"}, {Type: "file", File: &FilePart{MimeType: "text/plain", Data: "contents", Source: "source"}}}},
+		{ID: "call-1", Role: "assistant", Parts: []Part{{Type: "tool", Tool: &ToolPart{CallID: "effect-1", Name: "write", Input: "{}", Status: "pending"}}}},
+		{ID: "result-1", Role: "tool", Parts: []Part{{Type: "tool", Tool: &ToolPart{CallID: "effect-1", Name: "write", Output: strings.Repeat("executed once ", 500), Status: "completed"}}}},
+		{ID: "call-2", Role: "assistant", Parts: []Part{{Type: "tool", Tool: &ToolPart{CallID: "effect-2", Name: "read", Input: "{}", Status: "pending"}}}},
+		{ID: "result-2", Role: "tool", Parts: []Part{{Type: "tool", Tool: &ToolPart{CallID: "effect-2", Name: "read", Output: "recent result retained", Status: "completed"}}}},
+	}
+	s.Tokens.Input = 21000
+	before := s.GetMessages()
+	if !s.AutomaticCompactionNeeded() {
+		t.Fatal("long single turn must be eligible")
+	}
+	if err := s.CompactAndContinue(t.Context(), model, nil); err != nil {
+		t.Fatal(err)
+	}
+	after := s.GetMessages()
+	if len(after) != 5 || !after[0].Summary || !reflect.DeepEqual(after[1:3], before[:2]) || !reflect.DeepEqual(after[3:], before[4:]) {
+		t.Fatalf("latest input or complete tail changed: %+v", after)
+	}
+	if !reflect.DeepEqual(s.FilterCompacted(), after) {
+		t.Fatal("checkpoint dropped retained user input")
+	}
+	if len(model.Requests()) != 1 {
+		t.Fatal("expected exactly one summary call")
+	}
+	s.Tokens.Input = 21000
+	if err := s.CompactAndContinue(t.Context(), model, nil); !errors.Is(err, ErrContextUncompactable) {
+		t.Fatalf("summary-only prefix and one tail step must not loop: %v", err)
+	}
+	if !reflect.DeepEqual(after, s.GetMessages()) || len(model.Requests()) != 1 {
+		t.Fatal("failed compaction changed checkpoint or called model")
+	}
+}
+
+func TestTurnProgressCompactionRejectsUnsettledEffects(t *testing.T) {
+	history := []Message{
+		{Role: "user", Content: "request"},
+		{Role: "assistant", Parts: []Part{{Type: "tool", Tool: &ToolPart{CallID: "pending", Name: "write", Input: "{}", Status: "pending"}}}},
+		{Role: "assistant", Content: "another step"},
+		{Role: "assistant", Content: "newest step"},
+	}
+	if cut := turnProgressCut(history, 0, ModelLimits{Input: 10000}); cut != 0 {
+		t.Fatalf("compaction crossed an unsettled effect at %d", cut)
+	}
+}
+
+func TestTurnProgressCompactionPreservesProviderError(t *testing.T) {
+	config := DefaultCompactionConfig()
+	config.CompactTurnProgress = true
+	s := NewWithOptions(SessionOptions{Limits: ModelLimits{Input: 20000}, CompactionConfig: &config})
+	t.Cleanup(s.Cancel)
+	s.Messages = []Message{
+		{Role: "user", Content: "original task"},
+		{Role: "assistant", Content: "completed first step"},
+		{Role: "assistant", Content: "recent step"},
+	}
+	before := s.GetMessages()
+	providerErr := errors.New("summary provider unavailable")
+	model := newMockModel(t, testutil.MockConfig{ID: "fixture",
+		Default: &testutil.MockResponse{Events: testutil.MockErrorResponse(providerErr)}})
+	err := s.CompactAndContinue(t.Context(), model, nil)
+	if !errors.Is(err, providerErr) || errors.Is(err, ErrContextUncompactable) {
+		t.Fatalf("want provider error without context exhaustion, got %v", err)
+	}
+	if !reflect.DeepEqual(before, s.GetMessages()) || len(model.Requests()) != 1 {
+		t.Fatal("provider failure changed the transcript or retried the request")
+	}
+}
