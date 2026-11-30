@@ -7,7 +7,7 @@ import (
 )
 
 // TestPickSearchModel_Live asserts the autopicker resolves a current default
-// web-search model for every LLM backend against the active catalog.
+// web-search model for OpenAI, Gemini and Grok against the active catalog.
 // It FAILS if a backend's filters (language + tool_call + non-deprecated +
 // tier token) leave nothing pickable — the regression we want to catch when a
 // provider deprecates or renames the model the backend used to hardcode.
@@ -34,7 +34,6 @@ func TestPickSearchModel_Live(t *testing.T) {
 		{"openai", "openai", []string{"nano", "mini"}},
 		{"gemini", "google", []string{"flash-lite", "flash"}},
 		{"grok", "xai", []string{"fast", "mini", "non-reasoning"}},
-		{"kimi", "moonshotai", []string{"k2"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -56,5 +55,18 @@ func TestPickSearchModel_Live(t *testing.T) {
 			}
 			t.Logf("%s → %s", tc.name, got)
 		})
+	}
+}
+
+func TestDefaultModelKimiDeprecatedTierFallback(t *testing.T) {
+	info, ok := provider.GetModelInfo("moonshotai", "kimi-k2.6")
+	if !ok || info.Status != "deprecated" {
+		t.Fatal("catalog must declare the accepted kimi-k2.6 deprecation")
+	}
+	if got := pickSearchModel("moonshotai", []string{"k2"}); got != "" {
+		t.Fatalf("eligible K2 search model = %q, want none in the accepted catalog", got)
+	}
+	if got := DefaultModel("kimi"); got != "kimi-k2.6" {
+		t.Fatalf("Kimi fallback = %q, want kimi-k2.6", got)
 	}
 }

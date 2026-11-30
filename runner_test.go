@@ -32,11 +32,17 @@ import (
 	"github.com/airlockrun/sol/tools"
 )
 
-// Runner budget tests resolve metadata through the real catalog code against
-// the same checked-in snapshot before and after its asynchronous HTTP refresh.
-// Provider live-fetch and catalog-error tests run in their own test process.
+// Runner budget tests use test-owned model capacities through real catalog
+// resolution. The production inventory supplies the catalog validation floors.
 //
 //go:embed provider/catalogdata/catalog.json
+var runnerCatalogSource []byte
+
+const (
+	runnerSmallWindowModel  = "sol-fixture-small-window"
+	runnerNormalWindowModel = "sol-fixture-normal-window"
+)
+
 var runnerCatalogFixture []byte
 
 type runnerCatalogTransport struct {
@@ -60,14 +66,59 @@ func (t runnerCatalogTransport) RoundTrip(req *http.Request) (*http.Response, er
 }
 
 func TestMain(m *testing.M) {
-	if err := provider.ValidateCatalogJSON(runnerCatalogFixture); err != nil {
+	if err := initializeRunnerCatalogFixture(); err != nil {
 		fmt.Fprintln(os.Stderr, "invalid runner catalog fixture:", err)
 		os.Exit(2)
+	}
+	os.Exit(m.Run())
+}
+
+func initializeRunnerCatalogFixture() error {
+	var catalog map[string]*provider.ModelsDevProvider
+	if err := json.Unmarshal(runnerCatalogSource, &catalog); err != nil {
+		return err
+	}
+	openai := catalog["openai"]
+	if openai == nil || openai.Models == nil {
+		return errors.New("OpenAI catalog inventory is required")
+	}
+	for name, limits := range map[string]provider.ModelLimit{
+		runnerSmallWindowModel:  {Context: 8192, Output: 8192},
+		runnerNormalWindowModel: {Context: 128000, Output: 16384},
+	} {
+		openai.Models[name] = provider.ModelInfo{ID: name, Name: name, Kind: provider.KindLanguage, Limit: &limits}
+	}
+	var err error
+	runnerCatalogFixture, err = json.Marshal(catalog)
+	if err != nil {
+		return err
+	}
+	if err := provider.ValidateCatalogJSON(runnerCatalogFixture); err != nil {
+		return err
 	}
 	// Install once before tests start: no test or background refresh races with
 	// a transport replacement. Non-catalog requests retain their real transport.
 	http.DefaultTransport = runnerCatalogTransport{base: http.DefaultTransport}
-	os.Exit(m.Run())
+	// The active state must contain both test records before any runner starts.
+	// Lookups initiate the real asynchronous refresh through the fixture transport.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		small, smallOK := provider.GetModelInfo("openai", runnerSmallWindowModel)
+		normal, normalOK := provider.GetModelInfo("openai", runnerNormalWindowModel)
+		if smallOK && normalOK && small.Limit != nil && normal.Limit != nil &&
+			*small.Limit == (provider.ModelLimit{Context: 8192, Output: 8192}) &&
+			*normal.Limit == (provider.ModelLimit{Context: 128000, Output: 16384}) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("test model capacities did not become active: %w", ctx.Err())
+		case <-ticker.C:
+		}
+	}
 }
 
 func TestRunnerCatalogFixture(t *testing.T) {
@@ -88,8 +139,8 @@ func TestRunnerCatalogFixture(t *testing.T) {
 		model  string
 		limits session.ModelLimits
 	}{
-		{"gpt-4", session.ModelLimits{Context: 8192, Output: 8192}},
-		{"gpt-4o", session.ModelLimits{Context: 128000, Output: 16384}},
+		{runnerSmallWindowModel, session.ModelLimits{Context: 8192, Output: 8192}},
+		{runnerNormalWindowModel, session.ModelLimits{Context: 128000, Output: 16384}},
 	} {
 		t.Run(tt.model, func(t *testing.T) {
 			info := fixture["openai"].Models[tt.model]
@@ -446,7 +497,7 @@ func TestRunner_ModelLimits(t *testing.T) {
 		config  *session.CompactionConfig
 		wantErr bool
 	}{
-		{"catalog", "openai/gpt-4o", session.ModelLimits{}, nil, false},
+		{"catalog", "openai/" + runnerNormalWindowModel, session.ModelLimits{}, nil, false},
 		{"explicit unknown", "openai-compatible/private", session.ModelLimits{Context: 20000, Input: 15000, Output: 500}, nil, false},
 		{"unknown auto", "openai-compatible/private", session.ModelLimits{}, nil, false},
 		{"proxy auto", "", session.ModelLimits{}, nil, false},
@@ -482,7 +533,7 @@ func TestRunner_ModelLimits(t *testing.T) {
 					} else if entry != "child" {
 						want := tt.limits
 						if tt.name == "catalog" {
-							info, _ := provider.GetModelInfo("openai", "gpt-4o")
+							info, _ := provider.GetModelInfo("openai", runnerNormalWindowModel)
 							want = session.ModelLimits{Context: info.Limit.Context, Input: info.Limit.Input, Output: info.Limit.Output}
 						}
 						if r.session.ModelLimits != want {
@@ -506,8 +557,8 @@ func TestRunner_CompactionOutputLimit(t *testing.T) {
 		{"explicit unknown", "openai-compatible/private", session.ModelLimits{Input: 10000, Output: 2048}, 2048},
 		{"compaction cap", "openai-compatible/private", session.ModelLimits{Input: 10000, Output: 100_000}, session.OutputTokenMax},
 		{"unknown output", "openai-compatible/private", session.ModelLimits{Input: 10000}, session.OutputTokenMax},
-		{"catalog", "openai/gpt-4o", session.ModelLimits{}, 16384},
-		{"gpt-4 catalog", "openai/gpt-4", session.ModelLimits{}, 8192},
+		{"catalog", "openai/" + runnerNormalWindowModel, session.ModelLimits{}, 16384},
+		{"small-window catalog", "openai/" + runnerSmallWindowModel, session.ModelLimits{}, 8192},
 		{"small context", "openai-compatible/private", session.ModelLimits{Context: 8192, Output: 8192}, 8192},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -730,7 +781,7 @@ func TestRunner_SmallContextCompactsOnce(t *testing.T) {
 		model  string
 		limits session.ModelLimits
 	}{
-		{"gpt-4 catalog", "openai/gpt-4", session.ModelLimits{}},
+		{"small-window catalog", "openai/" + runnerSmallWindowModel, session.ModelLimits{}},
 		{"equal maxima", "openai-compatible/private", session.ModelLimits{Context: 8192, Output: 8192}},
 		{"larger output", "openai-compatible/private", session.ModelLimits{Context: 8192, Output: 32768}},
 		{"unknown output", "openai-compatible/private", session.ModelLimits{Context: 8192}},
@@ -754,7 +805,7 @@ func TestRunner_SmallContextCompactsOnce(t *testing.T) {
 				t.Fatalf("premature compaction: status %s, calls %d", result.Status, len(model.Requests()))
 			}
 			want := tt.limits
-			if tt.name == "gpt-4 catalog" {
+			if tt.name == "small-window catalog" {
 				want = session.ModelLimits{Context: 8192, Output: 8192}
 			}
 			if r.session.ModelLimits != want {
