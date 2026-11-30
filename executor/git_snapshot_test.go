@@ -92,7 +92,7 @@ func TestGitSnapshotIgnoresInheritedRepository(t *testing.T) {
 
 func TestSnapshotGitEnvironmentRemovesRepositoryCoordinates(t *testing.T) {
 	keys := strings.Fields(snapshotTestGit(t, t.TempDir(), "rev-parse", "--local-env-vars"))
-	keys = append(keys, "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0")
+	keys = append(keys, "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_INTERNAL_SUPER_PREFIX")
 	for _, key := range keys {
 		t.Setenv(key, "foreign-coordinate")
 	}

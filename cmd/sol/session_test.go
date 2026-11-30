@@ -98,7 +98,7 @@ func TestBatchSessionResumeCompactAndIsolation(t *testing.T) {
 	} {
 		out, diagnostic, err := run(args, "missing", "")
 		if i > 0 {
-			if err == nil || !strings.Contains(diagnostic, "no older history") {
+			if err == nil || !strings.Contains(diagnostic, "context budget cannot be reduced safely") {
 				t.Fatalf("repeated compact %q: %v %q %q", args, err, out, diagnostic)
 			}
 			continue

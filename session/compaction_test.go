@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"strings"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/airlockrun/goai"
 	"github.com/airlockrun/goai/message"
+	"github.com/airlockrun/goai/prompt"
 	"github.com/airlockrun/goai/stream"
 	"github.com/airlockrun/goai/testutil"
 )
@@ -113,10 +115,10 @@ func TestAutomaticCompactionEligibility(t *testing.T) {
 		history []Message
 		want    bool
 	}{
-		{"single turn", []Message{{Role: "user", Content: "latest"}, {Role: "assistant", Content: "answer"}}, false},
+		{"single turn", []Message{{Role: "user", Content: "latest"}, {Role: "assistant", Content: "answer"}}, true},
 		{"summary only prefix", []Message{{Role: "assistant", Summary: true, Content: "summary"}, {Role: "user", Content: "latest"}}, false},
 		{"human input context", []Message{{Role: "user", ParentID: "human", Content: "attached context"}, {ID: "human", Role: "user", Content: "latest"}}, false},
-		{"generated user does not open turn", []Message{{Role: "assistant", Summary: true, Content: "summary"}, {Role: "user", Content: "latest"}, {Role: "assistant", Content: "answer"}, {Role: "user", Generated: true, Content: "host event"}}, false},
+		{"generated user does not open turn", []Message{{Role: "assistant", Summary: true, Content: "summary"}, {Role: "user", Content: "latest"}, {Role: "assistant", Content: "answer"}, {Role: "user", Generated: true, Content: "host event"}}, true},
 		{"new human opens eligible prefix", []Message{{Role: "assistant", Summary: true, Content: "summary"}, {Role: "user", Content: "previous latest"}, {Role: "assistant", Content: "answer"}, {Role: "user", Content: "fresh human input"}}, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -249,14 +251,13 @@ func TestSessionCompactAndContinue_MessageOrder(t *testing.T) {
 		t.Fatalf("CompactAndContinue failed: %v", err)
 	}
 
-	want := append([]Message{before[0], {ID: s.Messages[1].ID, Role: "assistant", Content: "internal summary", Summary: true}}, before[3:]...)
+	want := append([]Message{before[0], {ID: s.Messages[1].ID, Role: "assistant", Content: "internal summary", Summary: true}}, before[3:5]...)
 	if got := s.GetMessages(); !reflect.DeepEqual(got, want) {
 		t.Errorf("messages = %#v, want %#v", got, want)
 	}
-	for _, msg := range model.Requests()[0].Messages {
-		if strings.Contains(msg.Content.Text, "immutable workspace A") || strings.Contains(msg.Content.Text, "latest request") || strings.Contains(msg.Content.Text, "already executed") {
-			t.Fatal("summarizer received latest turn")
-		}
+	request := MessagesToGoAI(before)
+	if got := model.Requests()[0].Messages[1 : len(model.Requests()[0].Messages)-2]; !reflect.DeepEqual(got, request[1:]) {
+		t.Fatal("summarizer did not receive all completed history")
 	}
 	if err := s.CompactAndContinue(context.Background(), model, nil); err == nil {
 		t.Fatal("repeated compaction must reject a summary-only prefix")
@@ -441,5 +442,277 @@ func TestCompact_RejectsIncompleteSummary(t *testing.T) {
 				t.Fatal("history mutated")
 			}
 		})
+	}
+}
+
+func TestCompactionCompletedHistoryAndPendingGroups(t *testing.T) {
+	for _, pending := range []bool{false, true} {
+		t.Run(map[bool]string{false: "all completed including newest", true: "parallel group unfinished"}[pending], func(t *testing.T) {
+			s := New("fixture", "developer", "fixture", ModelLimits{Input: 20000})
+			t.Cleanup(s.Cancel)
+			history := []Message{
+				{ID: "system", Role: "system", Content: "instructions"},
+				{ID: "old", Role: "user", Content: strings.Repeat("older history ", 100)},
+				{ID: "context", ParentID: "human", Role: "user", Content: "workspace snapshot"},
+				{ID: "human", Role: "user", Parts: []Part{{Type: "text", Text: "Implement and verify"}, {Type: "file", File: &FilePart{DataType: "text", Data: "verbatim attachment", MimeType: "text/plain", Source: "immutable-source"}}}},
+				{ID: "done-call", Role: "assistant", Parts: []Part{{Type: "tool", Tool: &ToolPart{CallID: "done", Name: "write", Input: `{}`, Status: "pending"}}}},
+				{ID: "done-result", Role: "tool", Parts: []Part{{Type: "tool", Tool: &ToolPart{CallID: "done", Name: "write", Output: strings.Repeat("latest completed evidence ", 900), Status: "completed"}}}},
+			}
+			if pending {
+				history = append(history,
+					Message{ID: "pending-call", Role: "assistant", Parts: []Part{
+						{Type: "tool", Tool: &ToolPart{CallID: "sibling-done", Name: "read", Input: `{}`, Status: "pending"}},
+						{Type: "tool", Tool: &ToolPart{CallID: "unfinished", Name: "write", Input: `{"pending-secret":true}`, Status: "running"}},
+					}},
+					Message{ID: "sibling-result", Role: "tool", Parts: []Part{{Type: "tool", Tool: &ToolPart{CallID: "sibling-done", Name: "read", Output: "sibling result", Status: "completed"}}}},
+					Message{ID: "event", Role: "user", Generated: true, Content: "host observation, not fresh intent"},
+				)
+			}
+			s.Messages = history
+			model := newMockModel(t, testutil.MockConfig{ID: "fixture", Default: &testutil.MockResponse{Events: testutil.MockTextResponse("Write done; verification remains. No replay.", testutil.MockUsage(100, 10))}})
+			if err := s.CompactAndContinue(t.Context(), model, nil); err != nil {
+				t.Fatal(err)
+			}
+			want := append([]Message{history[0], s.Messages[1]}, history[2:4]...)
+			if pending {
+				want = append(want, history[6:]...)
+			}
+			if !s.Messages[1].Summary || !reflect.DeepEqual(s.Messages, want) {
+				t.Fatal("compaction changed raw input/context or unfinished tool group")
+			}
+			request := model.Requests()[0]
+			encoded, err := json.Marshal(request.Messages)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, required := range []string{"older history", "latest completed evidence", "Implement and verify", "verbatim attachment"} {
+				if !strings.Contains(string(encoded), required) {
+					t.Fatalf("summarizer missing completed history/context %q", required)
+				}
+			}
+			if strings.Contains(string(encoded), "pending-secret") || strings.Contains(string(encoded), "sibling result") {
+				t.Fatal("unfinished parallel group was split into the summary")
+			}
+			if err := s.CompactAndContinue(t.Context(), model, nil); !errors.Is(err, ErrContextUncompactable) || len(model.Requests()) != 1 {
+				t.Fatalf("no-progress compaction loop: requests=%d error=%v", len(model.Requests()), err)
+			}
+		})
+	}
+}
+
+func TestCompactionProgressFailurePreservesHistory(t *testing.T) {
+	providerErr := errors.New("summary unavailable")
+	for _, tt := range []struct {
+		name   string
+		events []stream.Event
+		want   error
+	}{
+		{"provider", testutil.MockErrorResponse(providerErr), providerErr},
+		{"oversized summary", testutil.MockTextResponse(strings.Repeat("oversized ", 3000), testutil.MockUsage(100, 5000)), ErrContextUncompactable},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := New("fixture", "developer", "fixture", ModelLimits{Input: 20000})
+			t.Cleanup(s.Cancel)
+			s.Messages = []Message{{ID: "human", Role: "user", Content: "Do the work"}, {Role: "assistant", Content: strings.Repeat("completed progress ", 100)}}
+			before := s.GetMessages()
+			model := newMockModel(t, testutil.MockConfig{ID: "fixture", Default: &testutil.MockResponse{Events: tt.events}})
+			if err := s.CompactAndContinue(t.Context(), model, nil); !errors.Is(err, tt.want) {
+				t.Fatalf("error=%v want=%v", err, tt.want)
+			}
+			if !reflect.DeepEqual(before, s.Messages) || len(model.Requests()) != 1 {
+				t.Fatal("failed summary replaced context or retried model work")
+			}
+		})
+	}
+}
+
+func TestCompactionHistoryFence(t *testing.T) {
+	s := New("fixture", "developer", "fixture", ModelLimits{Input: 20000})
+	t.Cleanup(s.Cancel)
+	s.Messages = []Message{{ID: "human", Role: "user", Content: "Implement the change"}, {Role: "assistant", Content: strings.Repeat("completed progress ", 100)}}
+	model := newMockModel(t, testutil.MockConfig{ID: "fixture", Default: &testutil.MockResponse{Events: testutil.MockTextResponse("Work done.", testutil.MockUsage(100, 10))}})
+	added := false
+	opts := &CompactOptions{TransformMessages: func(messages []goai.Message) []goai.Message {
+		if !added {
+			added = true
+			s.AddMessage(Message{ID: "fresh", Role: "user", Content: "Do not lose this newly accepted input"})
+		}
+		return messages
+	}}
+	if err := s.CompactAndContinue(t.Context(), model, opts); err == nil || errors.Is(err, ErrContextUncompactable) {
+		t.Fatalf("concurrent history mutation must fail as an integrity conflict: %v", err)
+	}
+	if len(s.Messages) != 3 || s.Messages[2].ID != "fresh" || s.Messages[0].Summary {
+		t.Fatal("compaction replaced concurrently changed history")
+	}
+}
+
+func TestCompactionPendingGroupPrecedesLatestHuman(t *testing.T) {
+	s := New("fixture", "developer", "fixture", ModelLimits{Input: 20000})
+	t.Cleanup(s.Cancel)
+	s.Messages = []Message{
+		{Role: "user", Content: strings.Repeat("completed older work ", 100)},
+		{Role: "assistant", Parts: []Part{{Type: "tool", Tool: &ToolPart{CallID: "pending", Name: "write", Input: `{}`, Status: "pending"}}}},
+		{ID: "context", ParentID: "human", Role: "user", Content: "attached current state"},
+		{ID: "human", Role: "user", Content: "Wait for the outstanding operation"},
+	}
+	before := s.GetMessages()
+	model := newMockModel(t, testutil.MockConfig{ID: "fixture", Default: &testutil.MockResponse{Events: testutil.MockTextResponse("Older work done.", testutil.MockUsage(100, 10))}})
+	if err := s.CompactAndContinue(t.Context(), model, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !s.Messages[0].Summary || !reflect.DeepEqual(s.Messages[1:], before[1:]) {
+		t.Fatal("compaction reordered pending interaction or latest human/context")
+	}
+}
+
+func TestCompactionSettledToolOutcomesAndApprovals(t *testing.T) {
+	for _, outcome := range []struct {
+		name        string
+		output      message.ToolResultOutput
+		wantOutcome string
+	}{
+		{"success", message.TextOutput{Value: strings.Repeat("completed effect ", 100)}, "success"},
+		{"error", message.ErrorTextOutput{Value: strings.Repeat("tool failed with diagnostic ", 100)}, "error"},
+		{"error JSON", message.ErrorJSONOutput{Value: map[string]any{"diagnostic": strings.Repeat("tool error ", 100)}}, "error"},
+		{"denied", message.ExecutionDeniedOutput{Reason: strings.Repeat("execution not authorized ", 100)}, "denied"},
+		{"cancelled observation", message.ErrorTextOutput{Value: strings.Repeat("Unknown outcome: tool step deadline exceeded. Cancellation does not undo effects; inspect before retrying. ", 30)}, "error"},
+	} {
+		for _, requestFirst := range []bool{false, true} {
+			t.Run(outcome.name+map[bool]string{false: "/call before approval", true: "/approval before call"}[requestFirst], func(t *testing.T) {
+				call := message.ToolCallPart{ID: "effect", Name: "write", Input: json.RawMessage(`{}`)}
+				approval := message.ToolApprovalRequestPart{ApprovalID: "decision", ToolCallID: "effect", ToolName: "write"}
+				parts := []message.Part{call, approval}
+				if requestFirst {
+					parts = []message.Part{approval, call}
+				}
+				wire := []goai.Message{
+					goai.NewUserMessage("Inspect completed effects before continuing"),
+					{Role: message.RoleAssistant, Content: message.Content{Parts: parts}},
+					{Role: message.RoleTool, Content: message.Content{Parts: []message.Part{
+						message.ToolApprovalResponsePart{ApprovalID: "decision", Approved: outcome.wantOutcome != "denied"},
+						message.ToolResultPart{ToolCallID: "effect", ToolName: "write", Output: outcome.output},
+					}}},
+				}
+				if _, err := prompt.ConvertToLanguageModelPrompt(t.Context(), prompt.ConvertOptions{Prompt: prompt.StandardizedPrompt{Messages: wire}}); err != nil {
+					t.Fatalf("fixture is not a valid actual goai approval/result representation: %v", err)
+				}
+				s := New("fixture", "developer", "fixture", ModelLimits{Input: 20000})
+				t.Cleanup(s.Cancel)
+				s.Messages = FromGoAIMessages(wire)
+				tool := s.Messages[2].Parts[1].Tool
+				if tool.Status != "completed" || tool.Outcome != outcome.wantOutcome {
+					t.Fatalf("actual terminal result representation: status=%s outcome=%s", tool.Status, tool.Outcome)
+				}
+				input := s.Messages[0]
+				model := newMockModel(t, testutil.MockConfig{ID: "fixture", Default: &testutil.MockResponse{Events: testutil.MockTextResponse("Tool interaction ended; outcomes may be unknown. Inspect without replay.", testutil.MockUsage(100, 10))}})
+				if err := s.CompactAndContinue(t.Context(), model, nil); err != nil {
+					t.Fatal(err)
+				}
+				if len(s.Messages) != 2 || !s.Messages[0].Summary || !reflect.DeepEqual(s.Messages[1], input) || len(model.Requests()) != 1 {
+					t.Fatal("settled tool/approval group was retained as permanently unfinished")
+				}
+			})
+		}
+	}
+}
+
+func TestCompactionBudgetBackoffPreservesAssociatedInput(t *testing.T) {
+	s := New("fixture", "developer", "fixture", ModelLimits{Input: 20000})
+	t.Cleanup(s.Cancel)
+	history := []Message{
+		{ID: "system", Role: "system", Content: "source-policy: retain system authority"},
+		{Role: "user", Content: strings.Repeat("completed older decisions ", 50)},
+		{ID: "context", ParentID: "human", Role: "user", Generated: true, Content: `<airlock_context>{"workspace":{"path":"/safe"}}</airlock_context>`},
+		{ID: "human", Role: "user", Content: strings.Repeat("verbatim latest human constraint ", 100)},
+	}
+	s.Messages = history
+	fullRequest := s.compactionMessages(MessagesToGoAI(history), nil)
+	s.ModelLimits.Input = EstimateMessagesTokens(FromGoAIMessages(fullRequest)) - 1
+	if s.compactionFits(history, nil) || !s.compactionFits(history[:3], nil) {
+		t.Fatal("fixture does not force budget backoff between associated context and human input")
+	}
+	model := newMockModel(t, testutil.MockConfig{ID: "fixture", Default: &testutil.MockResponse{Events: testutil.MockTextResponse("Older decisions retained.", testutil.MockUsage(100, 10))}})
+	if err := s.CompactAndContinue(t.Context(), model, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Messages) != 4 || !reflect.DeepEqual(s.Messages[0], history[0]) || !s.Messages[1].Summary || !reflect.DeepEqual(s.Messages[2:], history[2:]) {
+		t.Fatal("budget backoff split, duplicated or reordered raw associated input/system instructions")
+	}
+	request := model.Requests()[0].Messages
+	if s.ModelLimits.ExceedsInputBudget(EstimateMessagesTokens(FromGoAIMessages(request))) {
+		t.Fatal("summary request exceeds its normalized budget")
+	}
+	for _, msg := range request {
+		if strings.Contains(msg.Content.Text, "source-policy:") {
+			t.Fatal("source system instructions were repurposed as summarizer history")
+		}
+		if strings.Contains(msg.Content.Text, "<airlock_context>") && msg.Role != message.RoleUser {
+			t.Fatal("associated context was promoted out of its data role")
+		}
+	}
+}
+
+func TestCompactionParallelTerminalAndPendingResults(t *testing.T) {
+	for _, settled := range []bool{false, true} {
+		t.Run(map[bool]string{false: "error sibling with pending call", true: "error and denial both settled"}[settled], func(t *testing.T) {
+			wire := []goai.Message{
+				goai.NewUserMessage(strings.Repeat("older completed work ", 100)),
+				goai.NewUserMessage("Inspect effects before continuing"),
+				goai.NewAssistantMessageWithParts(
+					message.ToolCallPart{ID: "error", Name: "write", Input: json.RawMessage(`{}`)},
+					message.ToolCallPart{ID: "denied", Name: "write", Input: json.RawMessage(`{}`)},
+				),
+				goai.NewToolMessage("error", "write", message.ErrorTextOutput{Value: "unknown effects; inspect before retrying"}),
+			}
+			if settled {
+				wire = append(wire, goai.NewToolMessage("denied", "write", message.ExecutionDeniedOutput{Reason: "not authorized"}))
+			}
+			s := New("fixture", "developer", "fixture", ModelLimits{Input: 20000})
+			t.Cleanup(s.Cancel)
+			s.Messages = FromGoAIMessages(wire)
+			before := s.GetMessages()
+			model := newMockModel(t, testutil.MockConfig{ID: "fixture", Default: &testutil.MockResponse{Events: testutil.MockTextResponse("Work history retained; inspect effects without replay.", testutil.MockUsage(100, 10))}})
+			if err := s.CompactAndContinue(t.Context(), model, nil); err != nil {
+				t.Fatal(err)
+			}
+			if settled {
+				if len(s.Messages) != 2 || !reflect.DeepEqual(s.Messages[1], before[1]) {
+					t.Fatal("settled failed/denied parallel group was mistaken for unfinished work")
+				}
+			} else if len(s.Messages) != len(before) || !reflect.DeepEqual(s.Messages[1:], before[1:]) {
+				t.Fatal("completed error sibling was split from its pending parallel group")
+			}
+			encoded, err := json.Marshal(model.Requests()[0].Messages)
+			if err != nil || strings.Contains(string(encoded), "unknown effects;") != settled {
+				t.Fatal("summary inclusion does not match complete parallel-group settlement")
+			}
+		})
+	}
+}
+
+func TestCompactionApprovalDecisionDoesNotSettleToolExecution(t *testing.T) {
+	wire := []goai.Message{
+		goai.NewUserMessage(strings.Repeat("completed earlier work ", 100)),
+		goai.NewUserMessage("Wait for the authorized operation to settle"),
+		{Role: message.RoleAssistant, Content: message.Content{Parts: []message.Part{
+			message.ToolApprovalRequestPart{ApprovalID: "decision", ToolCallID: "effect", ToolName: "write"},
+			message.ToolCallPart{ID: "effect", Name: "write", Input: json.RawMessage(`{}`)},
+		}}},
+		{Role: message.RoleTool, Content: message.Content{Parts: []message.Part{message.ToolApprovalResponsePart{ApprovalID: "decision", Approved: true}}}},
+	}
+	s := New("fixture", "developer", "fixture", ModelLimits{Input: 20000})
+	t.Cleanup(s.Cancel)
+	s.Messages = FromGoAIMessages(wire)
+	before := s.GetMessages()
+	model := newMockModel(t, testutil.MockConfig{ID: "fixture", Default: &testutil.MockResponse{Events: testutil.MockTextResponse("Earlier work done.", testutil.MockUsage(100, 10))}})
+	if err := s.CompactAndContinue(t.Context(), model, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Messages) != len(before) || !s.Messages[0].Summary || !reflect.DeepEqual(s.Messages[1:], before[1:]) {
+		t.Fatal("approval decision discarded an operation without a settled tool result")
+	}
+	if err := s.CompactAndContinue(t.Context(), model, nil); !errors.Is(err, ErrContextUncompactable) || len(model.Requests()) != 1 {
+		t.Fatal("unfinished approved operation became fresh compactable progress")
 	}
 }

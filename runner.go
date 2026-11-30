@@ -453,6 +453,14 @@ func (r *Runner) Run(ctx context.Context, prompt string) (*RunResult, error) {
 			r.stopForSafeBoundaryError(ctx, result, err)
 			return result, err
 		}
+		if err := r.compactBeforeModel(ctx, systemPrompt); err != nil {
+			result.Status = RunFailed
+			result.Messages = r.copyMessages()
+			result.NewMessages = r.copyNewMessages()
+			result.CompactionState = r.compactionState
+			result.Error = err
+			return result, err
+		}
 		stepResult, err := r.runStep(ctx)
 		if err != nil {
 			// Check for suspension (permission/question needed)
@@ -528,6 +536,12 @@ func (r *Runner) Run(ctx context.Context, prompt string) (*RunResult, error) {
 			return result, nil
 		}
 
+		// A completed answer needs no further model input budget.
+		if stepResult.FinishReason != stream.FinishReasonToolCalls && admitted == 0 {
+			result.Status = RunCompleted
+			break
+		}
+
 		// Check for context overflow and compact if needed
 		if r.session.IsOverflow() {
 			r.log("[%s] Context overflow detected, compacting...\n", r.agent.Name)
@@ -551,11 +565,6 @@ func (r *Runner) Run(ctx context.Context, prompt string) (*RunResult, error) {
 			}
 		}
 
-		// Check if we should stop
-		if stepResult.FinishReason != stream.FinishReasonToolCalls && admitted == 0 {
-			result.Status = RunCompleted
-			break
-		}
 	}
 
 	result.Messages = r.copyMessages()
@@ -699,24 +708,32 @@ func (r *Runner) compactNow(ctx context.Context, systemPrompt string) (int, erro
 			return coalesceConsecutiveUser(redactMessages(filtered, r.agent.Redactor))
 		},
 	}
-	if err := r.session.CompactAndContinue(ctx, boundedModel, compactOpts); err != nil {
-		if ctx.Err() != nil {
-			err = errors.Join(err, stepContextError(ctx))
+	// Build a tentative checkpoint. Failed summaries, insufficient reduction and
+	// failed durable commits cannot replace the runner's accepted model history.
+	candidate := session.NewWithOptions(session.SessionOptions{ID: r.session.ID, AgentName: r.session.AgentName, ModelID: r.session.ModelID, Limits: r.session.ModelLimits, CompactionConfig: &r.session.CompactionConfig})
+	defer candidate.Cancel()
+	candidate.Messages = r.session.GetMessages()
+	var compactedMsgs, modelMessages []goai.Message
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := candidate.CompactAndContinue(ctx, boundedModel, compactOpts); err != nil {
+			if ctx.Err() != nil {
+				err = errors.Join(err, stepContextError(ctx))
+			}
+			return 0, fmt.Errorf("compaction error: %w", err)
 		}
-		return 0, fmt.Errorf("compaction error: %w", err)
+		compactedMsgs = r.modelHistory(candidate.GetMessages())
+		modelMessages = append([]goai.Message{goai.NewSystemMessage(systemPrompt)}, compactedMsgs...)
+		candidate.Tokens = session.Tokens{Input: session.EstimateMessagesTokens(session.FromGoAIMessages(modelMessages))}
+		if !candidate.ModelLimits.ExceedsInputBudget(candidate.Tokens.Input) {
+			break
+		}
+		if attempt == 1 {
+			return 0, fmt.Errorf("%w: compacted history exceeds model input limit", session.ErrContextUncompactable)
+		}
 	}
-
-	compactedMsgs := r.modelHistory(r.session.GetMessages())
-	r.messages = append([]goai.Message{goai.NewSystemMessage(systemPrompt)}, compactedMsgs...)
-	r.compactionState = &CompactionState{Messages: compactedMsgs}
-	r.session.Tokens = session.Tokens{Input: session.EstimateMessagesTokens(session.FromGoAIMessages(r.messages))}
-	if r.session.ModelLimits.ExceedsInputBudget(r.session.Tokens.Input) {
-		return 0, errors.New("compacted history and intact latest turn exceed model input limit")
-	}
-
-	tokensFreed := max(0, preTokens-session.EstimateMessagesTokens(r.session.GetMessages()))
+	tokensFreed := max(0, preTokens-session.EstimateMessagesTokens(candidate.GetMessages()))
 	if r.store != nil {
-		postCheckpoint := r.session.GetMessages()
+		postCheckpoint := candidate.GetMessages()
 		storeCtx, storeCancel := context.WithTimeout(ctx, r.maintenanceTimeout)
 		defer storeCancel()
 		if err := r.store.Compact(storeCtx, postCheckpoint, tokensFreed); err != nil {
@@ -724,6 +741,11 @@ func (r *Runner) compactNow(ctx context.Context, systemPrompt string) (int, erro
 			return 0, fmt.Errorf("store compact: %w", err)
 		}
 	}
+	r.session.Messages = candidate.GetMessages()
+	r.session.Tokens = candidate.Tokens
+	r.messages = modelMessages
+	r.compactionState = &CompactionState{Messages: compactedMsgs}
+	r.bus.Publish(bus.EventSessionCompacted, bus.SessionCompactedPayload{SessionID: r.session.ID})
 	return tokensFreed, nil
 }
 
@@ -881,6 +903,14 @@ func (r *Runner) Continue(ctx context.Context, prompt string) (*RunResult, error
 			r.stopForSafeBoundaryError(ctx, result, err)
 			return result, err
 		}
+		if err := r.compactBeforeModel(ctx, systemPrompt); err != nil {
+			result.Status = RunFailed
+			result.Messages = r.copyMessages()
+			result.NewMessages = r.copyNewMessages()
+			result.CompactionState = r.compactionState
+			result.Error = err
+			return result, err
+		}
 		stepResult, err := r.runStep(ctx)
 		if err != nil {
 			if suspResult, ok := r.handleSuspension(err, stepResult, result); ok {
@@ -952,6 +982,11 @@ func (r *Runner) Continue(ctx context.Context, prompt string) (*RunResult, error
 			return result, nil
 		}
 
+		if stepResult.FinishReason != stream.FinishReasonToolCalls && admitted == 0 {
+			result.Status = RunCompleted
+			break
+		}
+
 		if r.session.IsOverflow() {
 			r.log("[%s] Context overflow detected, compacting...\n", r.agent.Name)
 
@@ -974,10 +1009,6 @@ func (r *Runner) Continue(ctx context.Context, prompt string) (*RunResult, error
 			}
 		}
 
-		if stepResult.FinishReason != stream.FinishReasonToolCalls && admitted == 0 {
-			result.Status = RunCompleted
-			break
-		}
 	}
 
 	result.Messages = r.copyMessages()
@@ -1019,6 +1050,28 @@ func (r *Runner) stopForSafeBoundaryError(ctx context.Context, result *RunResult
 	result.NewMessages = r.copyNewMessages()
 	result.CompactionState = r.compactionState
 	result.Error = err
+}
+
+// compactBeforeModel prepares admitted input before the main-model step.
+// Compaction failures are terminal, not interrupted main-model responses.
+func (r *Runner) compactBeforeModel(ctx context.Context, systemPrompt string) error {
+	// Safe-boundary admission is complete. Estimate the projected input before
+	// dispatch, including loaded history and newly admitted human input. Keep
+	// reported usage intact; the probe owns no accepted runner state.
+	probe := session.NewWithOptions(session.SessionOptions{ID: r.session.ID, AgentName: r.session.AgentName, ModelID: r.session.ModelID, Limits: r.session.ModelLimits, CompactionConfig: &r.session.CompactionConfig})
+	probe.Messages = r.session.GetMessages()
+	probe.Tokens = session.Tokens{Input: session.EstimateMessagesTokens(session.FromGoAIMessages(r.messages))}
+	if probe.IsOverflow() && r.prune() > 0 {
+		probe.Messages = r.session.GetMessages()
+		probe.Tokens = session.Tokens{Input: session.EstimateMessagesTokens(session.FromGoAIMessages(r.messages))}
+	}
+	needed := probe.AutomaticCompactionNeeded()
+	probe.Cancel()
+	if needed {
+		_, err := r.compactAutomatically(ctx, systemPrompt)
+		return err
+	}
+	return nil
 }
 
 // runStep executes a single step of the thinking loop.

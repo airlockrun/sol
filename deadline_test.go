@@ -175,7 +175,8 @@ func TestCompactionModelBudgets(t *testing.T) {
 				}()
 				return ch, nil
 			}})
-			store := &testStore{messages: []session.Message{{Role: "user", Content: "older"}, {Role: "user", Content: "latest"}}}
+			older := strings.Repeat("older completed history ", 100)
+			store := &testStore{messages: []session.Message{{Role: "user", Content: older}, {Role: "user", Content: "latest"}}}
 			wall, idle := time.Second, time.Second
 			if name == "wall" {
 				wall = 40 * time.Millisecond
@@ -206,7 +207,7 @@ func TestCompactionModelBudgets(t *testing.T) {
 			if name != "caller" && !errors.Is(err, ErrStepDeadline) {
 				t.Fatalf("missing model deadline identity: %v", err)
 			}
-			if len(store.messages) != 2 || store.messages[0].Content != "older" {
+			if len(store.messages) != 2 || store.messages[0].Content != older {
 				t.Fatal("failed compaction changed history")
 			}
 		})
@@ -223,7 +224,7 @@ func (s *deadlineCompactionStore) Compact(ctx context.Context, _ []session.Messa
 }
 
 func TestCompactionCheckpointDeadline(t *testing.T) {
-	store := &deadlineCompactionStore{testStore: testStore{messages: []session.Message{{Role: "user", Content: "older"}, {Role: "user", Content: "latest"}}}}
+	store := &deadlineCompactionStore{testStore: testStore{messages: []session.Message{{Role: "user", Content: "older completed history to summarize"}, {Role: "user", Content: "latest"}}}}
 	model := newMockModel(t, testutil.MockConfig{ID: "summary", Default: &testutil.MockResponse{Text: "summary"}})
 	r := NewRunner(RunnerOptions{Agent: testAgent(nil), Model: model, SessionStore: store, MaintenanceTimeout: 10 * time.Millisecond, Quiet: true})
 	if _, err := r.Compact(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
@@ -232,7 +233,7 @@ func TestCompactionCheckpointDeadline(t *testing.T) {
 	if r.canContinue {
 		t.Fatal("runner may continue after checkpoint failure")
 	}
-	if store.messages[0].Content != "older" {
+	if store.messages[0].Content != "older completed history to summarize" {
 		t.Fatal("failed checkpoint replaced durable history")
 	}
 }

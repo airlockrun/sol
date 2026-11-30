@@ -91,11 +91,15 @@ Flags:
 - `--clear` — reset the selected session's active context, retaining full history
 - `--help`, `--version` — usage and version without configuration or credential access
 
-Compaction summarizes only history before the latest human input. That input,
-its host context, and all following assistant/tool messages remain intact.
-Repeating compaction without another human input reports that no older history
-is eligible. An oversized latest turn fails rather than discarding executed
-actions or replaying tools.
+Compaction summarizes completed history, including work within the current turn.
+The latest human request, attachments and associated context remain verbatim.
+Unfinished tool groups remain intact until they settle. Summaries preserve useful
+decisions, results and remaining work; completed actions are records, not requests
+to replay them. Successful automatic compaction continues the same run. Summary
+requests are bounded at complete tool-group boundaries. Irreducible context or a
+summary that cannot reduce it returns `session.ErrContextUncompactable` without
+replacing the accepted checkpoint or replaying work. A summary alone is not fresh
+progress eligible for compaction.
 
 Administrative commands require `--session`, `--auth`, or `--config`. Positional
 words always form the prompt: `sol session list` sends `session list` to the model.
