@@ -1,12 +1,16 @@
 package sol
 
 import (
+	"bytes"
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"strings"
 	"sync"
@@ -27,6 +31,92 @@ import (
 	"github.com/airlockrun/sol/session"
 	"github.com/airlockrun/sol/tools"
 )
+
+// Runner budget tests resolve metadata through the real catalog code against
+// the same checked-in snapshot before and after its asynchronous HTTP refresh.
+// Provider live-fetch and catalog-error tests run in their own test process.
+//
+//go:embed provider/catalogdata/catalog.json
+var runnerCatalogFixture []byte
+
+type runnerCatalogTransport struct {
+	base http.RoundTripper
+}
+
+func (t runnerCatalogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.String() != provider.CatalogURL {
+		return t.base.RoundTrip(req)
+	}
+	if req.Method != http.MethodGet {
+		return nil, fmt.Errorf("runner catalog fixture: unexpected method %s", req.Method)
+	}
+	return &http.Response{
+		StatusCode:    http.StatusOK,
+		Header:        http.Header{"Content-Type": {"application/json"}},
+		Body:          io.NopCloser(bytes.NewReader(runnerCatalogFixture)),
+		ContentLength: int64(len(runnerCatalogFixture)),
+		Request:       req,
+	}, nil
+}
+
+func TestMain(m *testing.M) {
+	if err := provider.ValidateCatalogJSON(runnerCatalogFixture); err != nil {
+		fmt.Fprintln(os.Stderr, "invalid runner catalog fixture:", err)
+		os.Exit(2)
+	}
+	// Install once before tests start: no test or background refresh races with
+	// a transport replacement. Non-catalog requests retain their real transport.
+	http.DefaultTransport = runnerCatalogTransport{base: http.DefaultTransport}
+	os.Exit(m.Run())
+}
+
+func TestRunnerCatalogFixture(t *testing.T) {
+	catalogResponse, err := http.Get(provider.CatalogURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalogBody, err := io.ReadAll(catalogResponse.Body)
+	catalogResponse.Body.Close()
+	if err != nil || catalogResponse.StatusCode != http.StatusOK || !bytes.Equal(catalogBody, runnerCatalogFixture) {
+		t.Fatalf("catalog fixture response changed: status=%d error=%v", catalogResponse.StatusCode, err)
+	}
+	var fixture map[string]provider.ModelsDevProvider
+	if err := json.Unmarshal(catalogBody, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		model  string
+		limits session.ModelLimits
+	}{
+		{"gpt-4", session.ModelLimits{Context: 8192, Output: 8192}},
+		{"gpt-4o", session.ModelLimits{Context: 128000, Output: 16384}},
+	} {
+		t.Run(tt.model, func(t *testing.T) {
+			info := fixture["openai"].Models[tt.model]
+			if info.Limit == nil {
+				t.Fatalf("fixture missing model limits for %s", tt.model)
+			}
+			got := session.ModelLimits{Context: info.Limit.Context, Input: info.Limit.Input, Output: info.Limit.Output}
+			if got != tt.limits {
+				t.Fatalf("fixture limits=%+v want=%+v", got, tt.limits)
+			}
+		})
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte("non-catalog response"))
+	}))
+	defer server.Close()
+	response, err := http.Get(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil || response.StatusCode != http.StatusAccepted || string(body) != "non-catalog response" {
+		t.Fatalf("non-catalog transport changed: status=%d body=%q error=%v", response.StatusCode, body, err)
+	}
+}
 
 func newMockModel(t testing.TB, config testutil.MockConfig) *testutil.MockModel {
 	t.Helper()
@@ -423,12 +513,16 @@ func TestRunner_CompactionOutputLimit(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			for _, entry := range []string{"Compact", "Run", "Continue", "child"} {
 				t.Run(entry, func(t *testing.T) {
-					a := testAgent(tool.Set{})
+					a := testAgent(tool.Set{"noop": tool.New("noop").Build()})
 					a.Model = tt.model
 					responses := []testutil.MockResponse{{Events: testutil.MockTextResponse("summary", testutil.MockUsage(10, 2))}}
 					idx := 0
 					if entry != "Compact" {
-						responses = append([]testutil.MockResponse{{Events: testutil.MockTextResponse("overflow", testutil.MockUsage(200_000, 1))}}, responses...)
+						name := "noop"
+						if entry == "child" {
+							name = "read"
+						}
+						responses = append([]testutil.MockResponse{{Events: testutil.MockToolCallResponse("overflow", name, map[string]any{}, testutil.MockUsage(200_000, 1))}}, responses...)
 						responses = append(responses, testutil.MockResponse{Events: testutil.MockTextResponse("done", testutil.MockUsage(10, 2))})
 						idx++
 					}
@@ -438,7 +532,7 @@ func TestRunner_CompactionOutputLimit(t *testing.T) {
 					}
 					model := newMockModel(t, testutil.MockConfig{ID: "fixture",
 						Responses: responses})
-					r := NewRunner(RunnerOptions{Agent: a, Model: model, ModelLimits: tt.limits, SessionStore: &testStore{messages: []session.Message{{Role: "user", Content: "old"}, {Role: "user", Content: "latest"}}}, Quiet: true})
+					r := NewRunner(RunnerOptions{Agent: a, Model: model, ModelLimits: tt.limits, SessionStore: &testStore{messages: []session.Message{{Role: "user", Content: "older completed history to summarize"}, {Role: "user", Content: "latest"}}}, Quiet: true})
 					var err error
 					switch entry {
 					case "Compact":
@@ -452,12 +546,6 @@ func TestRunner_CompactionOutputLimit(t *testing.T) {
 						_, err = r.Continue(context.Background(), "again")
 					case "child":
 						_, err = r.SpawnSubagent(context.Background(), "general", "go")
-					}
-					if entry == "child" {
-						if err == nil || !strings.Contains(err.Error(), "no older history") || len(model.Requests()) != 1 {
-							t.Fatalf("single child turn must fail without summarizing or replaying: %v", err)
-						}
-						return
 					}
 					if err != nil {
 						t.Fatal(err)
@@ -478,6 +566,164 @@ func TestRunner_CompactionOutputLimit(t *testing.T) {
 	}
 }
 
+func TestRunner_CompletedAnswerNeedsNoCompaction(t *testing.T) {
+	for _, entry := range []string{"Run", "Continue"} {
+		t.Run(entry, func(t *testing.T) {
+			config := testutil.MockConfig{ID: "completed", Default: &testutil.MockResponse{Events: testutil.MockTextResponse("done", testutil.MockUsage(12000, 2))}}
+			if entry == "Continue" {
+				config.Responses = []testutil.MockResponse{
+					{Events: testutil.MockTextResponse("first answer", testutil.MockUsage(10, 2))},
+					{Events: testutil.MockTextResponse("done", testutil.MockUsage(12000, 2))},
+				}
+			}
+			model := newMockModel(t, config)
+			store := &testStore{compactErr: errors.New("unnecessary checkpoint")}
+			r := NewRunner(RunnerOptions{Agent: testAgent(nil), Model: model, ModelLimits: session.ModelLimits{Input: 10000}, SessionStore: store, Quiet: true})
+			result, err := r.Run(t.Context(), "current request")
+			if entry == "Continue" && err == nil {
+				result, err = r.Continue(t.Context(), "next request")
+			}
+			want := 1
+			if entry == "Continue" {
+				want = 2
+			}
+			if err != nil || result.Status != RunCompleted || result.TotalText != "done" || len(model.Requests()) != want || result.CompactionState != nil {
+				t.Fatalf("completed answer: status=%s text=%q error=%v calls=%d", result.Status, result.TotalText, err, len(model.Requests()))
+			}
+		})
+	}
+}
+
+func TestRunner_PreDispatchCompactionFailureIsTerminal(t *testing.T) {
+	for _, entry := range []string{"Run", "Continue"} {
+		for _, maxSteps := range []int{1, 4} {
+			t.Run(fmt.Sprintf("%s/steps=%d", entry, maxSteps), func(t *testing.T) {
+				history := []goai.Message{
+					goai.NewUserMessage("original task"),
+					goai.NewAssistantMessage(strings.Repeat("completed progress ", 1200)),
+					goai.NewAssistantMessage(strings.Repeat("recent progress ", 1200)),
+				}
+				summaryErr := goaierrors.NewAPICallError(goaierrors.APICallErrorOptions{
+					Message: "retryable summary failure", IsRetryable: true, IsRetryableSet: true,
+				})
+				model := newMockModel(t, testutil.MockConfig{ID: "summary-failure", Responses: []testutil.MockResponse{
+					{Events: []stream.Event{
+						{Type: stream.EventTextDelta, Data: stream.TextDeltaEvent{Text: "incomplete summary"}},
+						{Type: stream.EventError, Data: stream.ErrorEvent{Error: summaryErr}},
+					}},
+					{Events: testutil.MockTextResponse("saved progress summary", testutil.MockUsage(100, 3))},
+					{Events: testutil.MockTextResponse("must not dispatch", testutil.MockUsage(500, 2))},
+				}})
+				a := testAgent(nil)
+				a.MaxSteps = maxSteps
+				r := NewRunner(RunnerOptions{Agent: a, Model: model, InitialMessages: history, ModelLimits: session.ModelLimits{Input: 9000}, MaxStreamErrorContinuations: 2, Quiet: true})
+				backoffs := 0
+				r.streamErrorBackoff = func(int) time.Duration { backoffs++; return 0 }
+				if entry == "Continue" {
+					r.initialMessages = nil
+					r.model = newMockModel(t, testutil.MockConfig{ID: "prime", Responses: []testutil.MockResponse{
+						{Events: testutil.MockTextResponse(history[1].Content.Text, testutil.MockUsage(1, 1))},
+						{Events: testutil.MockTextResponse(history[2].Content.Text, testutil.MockUsage(1, 1))},
+					}})
+					if _, err := r.Run(t.Context(), "original task"); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := r.Continue(t.Context(), ""); err != nil {
+						t.Fatal(err)
+					}
+					r.model = model
+				}
+				inputTokensUsed := r.inputTokensUsed
+				var result *RunResult
+				var err error
+				if entry == "Run" {
+					result, err = r.Run(t.Context(), "")
+				} else {
+					result, err = r.Continue(t.Context(), "")
+				}
+				if !errors.Is(err, summaryErr) || !errors.Is(result.Error, summaryErr) || result.Status != RunFailed {
+					t.Errorf("pre-dispatch failure: status=%s error=%v result.Error=%v", result.Status, err, result.Error)
+				}
+				if len(model.Requests()) != 1 {
+					t.Errorf("model requests = %d, want only one failed summary and no main-model dispatch", len(model.Requests()))
+				}
+				if len(result.Steps) != 0 || result.TotalText != "" || result.Usage.GrandTotal() != 0 {
+					t.Errorf("preflight consumed main-model steps/usage: steps=%d text=%q usage=%+v", len(result.Steps), result.TotalText, result.Usage)
+				}
+				if r.streamErrorContinuations != 0 || backoffs != 0 || r.inputTokensUsed != inputTokensUsed {
+					t.Errorf("preflight consumed recovery/input budget: continuations=%d backoffs=%d input=%d want=%d", r.streamErrorContinuations, backoffs, r.inputTokensUsed, inputTokensUsed)
+				}
+				for _, msg := range result.Messages {
+					if strings.Contains(msg.Content.Text, "model response was interrupted") {
+						t.Error("summary failure injected a fake interrupted main-model response")
+					}
+				}
+				if result.CompactionState != nil || len(result.NewMessages) != 0 || r.canContinue {
+					t.Errorf("failed compaction accepted new state: checkpoint=%v new=%d canContinue=%t", result.CompactionState, len(result.NewMessages), r.canContinue)
+				}
+				calls := len(model.Requests())
+				if later, laterErr := r.Continue(t.Context(), "do not reopen failed transcript"); laterErr == nil || later != nil || len(model.Requests()) != calls {
+					t.Errorf("Continue after terminal compaction failure: result=%v error=%v calls=%d", later, laterErr, len(model.Requests()))
+				}
+			})
+		}
+	}
+}
+
+func TestRunner_LoadedProgressCompactsBeforeDispatch(t *testing.T) {
+	for _, entry := range []string{"Run", "Continue"} {
+		for _, failCommit := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/commitFailure=%t", entry, failCommit), func(t *testing.T) {
+				history := []session.Message{{Role: "user", Content: "original task"}, {Role: "assistant", Content: strings.Repeat("completed progress ", 1200)}, {Role: "assistant", Content: strings.Repeat("recent progress ", 1200)}}
+				store := &testStore{messages: history}
+				r := NewRunner(RunnerOptions{Agent: testAgent(nil), Model: newMockModel(t, testutil.MockConfig{ID: "prime", Default: &testutil.MockResponse{Events: testutil.MockTextResponse(history[1].Content, testutil.MockUsage(1, 1))}}), ModelLimits: session.ModelLimits{Input: 9000}, SessionStore: store, Quiet: true})
+				if entry == "Continue" {
+					store.messages = nil
+					if _, err := r.Run(t.Context(), "original task"); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := r.Continue(t.Context(), ""); err != nil {
+						t.Fatal(err)
+					}
+				}
+				commitErr := errors.New("checkpoint failed")
+				if failCommit {
+					store.compactErr = commitErr
+				}
+				model := newMockModel(t, testutil.MockConfig{ID: "loaded", Responses: []testutil.MockResponse{
+					{Events: testutil.MockTextResponse("saved progress summary", testutil.MockUsage(100, 3))},
+					{Events: testutil.MockTextResponse("done", testutil.MockUsage(500, 2))},
+				}})
+				r.model = model
+				var result *RunResult
+				var err error
+				if entry == "Run" {
+					result, err = r.Run(t.Context(), "")
+				} else {
+					result, err = r.Continue(t.Context(), "")
+				}
+				if failCommit {
+					if !errors.Is(err, commitErr) || result.Status != RunFailed || len(model.Requests()) != 1 || result.CompactionState != nil {
+						t.Fatalf("failed checkpoint dispatched: result=%s error=%v calls=%d", result.Status, err, len(model.Requests()))
+					}
+					encoded, _ := json.Marshal(r.messages)
+					if !strings.Contains(string(encoded), "completed progress") || strings.Contains(string(encoded), "saved progress summary") || store.messages[0].Summary {
+						t.Fatal("failed checkpoint replaced accepted history")
+					}
+					return
+				}
+				if err != nil || result.Status != RunCompleted || len(model.Requests()) != 2 || !store.messages[0].Summary {
+					t.Fatalf("loaded history: status=%s error=%v calls=%d", result.Status, err, len(model.Requests()))
+				}
+				encoded, _ := json.Marshal(model.Requests()[1].Messages)
+				if !strings.Contains(string(encoded), "original task") || !strings.Contains(string(encoded), "saved progress summary") || session.EstimateMessagesTokens(session.FromGoAIMessages(model.Requests()[1].Messages)) >= 9000 {
+					t.Fatal("dispatch did not use committed summary and protected request within budget")
+				}
+			})
+		}
+	}
+}
+
 func TestRunner_SmallContextCompactsOnce(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
@@ -490,12 +736,12 @@ func TestRunner_SmallContextCompactsOnce(t *testing.T) {
 		{"unknown output", "openai-compatible/private", session.ModelLimits{Context: 8192}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			a := testAgent(tool.Set{})
+			a := testAgent(tool.Set{"noop": tool.New("noop").Build()})
 			a.Model = tt.model
 			model := newMockModel(t, testutil.MockConfig{ID: "fixture",
 				Responses: []testutil.MockResponse{
 					{Events: testutil.MockTextResponse("first", testutil.MockUsage(3000, 1))},
-					{Events: testutil.MockTextResponse("overflow", testutil.MockUsage(5000, 1))},
+					{Events: testutil.MockToolCallResponse("overflow", "noop", map[string]any{}, testutil.MockUsage(5000, 1))},
 					{Events: testutil.MockTextResponse("summary", testutil.MockUsage(5000, 100))},
 					{Events: testutil.MockTextResponse("done", testutil.MockUsage(3000, 1))},
 				}})
@@ -539,11 +785,13 @@ func TestRunner_CustomContextCompaction(t *testing.T) {
 		{"zero model only", 0, 399999, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			a := testAgent(tool.Set{})
+			a := testAgent(tool.Set{"noop": tool.New("noop").Execute(func(context.Context, json.RawMessage, tool.CallOptions) (tool.Result, error) {
+				return tool.Result{Output: "second answer"}, nil
+			}).Build()})
 			limits := session.ModelLimits{Input: 900000, Output: 1000}
 			model := newMockModel(t, testutil.MockConfig{ID: "fixture", Responses: []testutil.MockResponse{
 				{Events: testutil.MockTextResponse("first answer", testutil.MockUsage(10, 1))},
-				{Events: testutil.MockTextResponse("second answer", testutil.MockUsage(tt.input, 1))},
+				{Events: testutil.MockToolCallResponse("second", "noop", map[string]any{}, testutil.MockUsage(tt.input, 1))},
 				{Events: testutil.MockTextResponse("short summary", testutil.MockUsage(20, 2))},
 				{Events: testutil.MockTextResponse("done", testutil.MockUsage(30, 1))},
 			}})
@@ -560,7 +808,7 @@ func TestRunner_CustomContextCompaction(t *testing.T) {
 			if (result.CompactionState != nil) != tt.wantCompact {
 				t.Fatalf("compaction state = %+v", result.CompactionState)
 			}
-			wantCalls := 2
+			wantCalls := 3
 			if tt.wantCompact {
 				wantCalls = 4
 			}
@@ -580,10 +828,9 @@ func TestRunner_CustomContextCompaction(t *testing.T) {
 				if !latest {
 					t.Fatal("latest turn lost")
 				}
-				for _, msg := range model.Requests()[2].Messages {
-					if strings.Contains(msg.Content.Text, "latest question") {
-						t.Fatal("latest turn sent to summarizer")
-					}
+				encoded, _ := json.Marshal(model.Requests()[2].Messages)
+				if !strings.Contains(string(encoded), "second answer") {
+					t.Fatal("summarizer did not receive completed latest-turn work")
 				}
 			}
 		})
@@ -617,16 +864,19 @@ func TestRunner_SoftContextSingleTurn(t *testing.T) {
 		t.Run(fmt.Sprint(limit), func(t *testing.T) {
 			model := newMockModel(t, testutil.MockConfig{ID: "fixture", Responses: []testutil.MockResponse{
 				{Events: testutil.MockTextResponse("completed answer", testutil.MockUsage(399999, 1))},
+				{Events: testutil.MockTextResponse("Done.", testutil.MockUsage(10, 1))},
+				{Events: testutil.MockTextResponse("Final answer.", testutil.MockUsage(10, 1))},
 			}})
 			config := session.DefaultCompactionConfig()
 			config.ContextLimit = limit
 			r := NewRunner(RunnerOptions{Agent: testAgent(tool.Set{}), Model: model, ModelLimits: session.ModelLimits{Input: 900000}, CompactionConfig: &config, Quiet: true})
 			result, err := r.Run(t.Context(), "single human turn")
-			if err != nil || result.Status != RunCompleted || len(model.Requests()) != 1 {
+			wantCalls := 1
+			if err != nil || result.Status != RunCompleted || len(model.Requests()) != wantCalls {
 				t.Fatalf("result=%+v error=%v calls=%d", result, err, len(model.Requests()))
 			}
-			if r.session.AutomaticCompactionNeeded() {
-				t.Fatal("irreducible soft context requested compaction")
+			if result.CompactionState != nil {
+				t.Fatal("completed answer requested compaction")
 			}
 		})
 	}
@@ -638,12 +888,12 @@ func TestRunner_SoftContextHistoryProgress(t *testing.T) {
 			model := newMockModel(t, testutil.MockConfig{ID: "fixture", Responses: []testutil.MockResponse{
 				{Events: testutil.MockToolCallResponse("c1", "noop", map[string]any{"step": 1}, testutil.MockUsage(399999, 1))},
 				{Events: testutil.MockTextResponse("first summary", testutil.MockUsage(10, 1))},
-				{Events: testutil.MockToolCallResponse("c2", "noop", map[string]any{"step": 2}, testutil.MockUsage(399999, 1))},
-				{Events: testutil.MockToolCallResponse("c3", "noop", map[string]any{"step": 3}, testutil.MockUsage(399999, 1))},
-				{Events: testutil.MockTextResponse("completed answer", testutil.MockUsage(399999, 1))},
+				{Events: testutil.MockToolCallResponse("c2", "noop", map[string]any{"step": 2}, testutil.MockUsage(100, 1))},
+				{Events: testutil.MockToolCallResponse("c3", "noop", map[string]any{"step": 3}, testutil.MockUsage(100, 1))},
+				{Events: testutil.MockTextResponse("completed answer", testutil.MockUsage(100, 1))},
 				{Events: testutil.MockToolCallResponse("c4", "noop", map[string]any{"step": 4}, testutil.MockUsage(399999, 1))},
 				{Events: testutil.MockTextResponse("second summary", testutil.MockUsage(10, 1))},
-				{Events: testutil.MockTextResponse("fresh turn answer", testutil.MockUsage(399999, 1))},
+				{Events: testutil.MockTextResponse("fresh turn answer", testutil.MockUsage(100, 1))},
 			}})
 			config := session.DefaultCompactionConfig()
 			config.ContextLimit = 400000
@@ -676,13 +926,13 @@ func TestRunner_SoftContextHistoryProgress(t *testing.T) {
 					}
 				}
 			}
-			if !latest || !calls["c1"] || !calls["c2"] || !calls["c3"] {
-				t.Fatalf("latest turn or tool batch lost: %+v", r.session.GetMessages())
+			if !latest || calls["c1"] || !calls["c2"] || !calls["c3"] {
+				t.Fatalf("completed history was not summarized or post-summary progress lost: %+v", r.session.GetMessages())
 			}
-			if !r.session.IsOverflow() || r.session.AutomaticCompactionNeeded() {
-				t.Fatal("soft pressure must remain observable without repeated compaction")
+			if r.session.IsOverflow() || r.session.AutomaticCompactionNeeded() {
+				t.Fatal("post-summary work below the trigger must not compact repeatedly")
 			}
-			if r.session.Tokens.Input+r.session.Tokens.Output+r.session.Tokens.Cache.Read != 400000 {
+			if r.session.Tokens.Input+r.session.Tokens.Output+r.session.Tokens.Cache.Read != 101 {
 				t.Fatalf("usage was rewritten to suppress compaction: %+v", r.session.Tokens)
 			}
 			result, err = r.Continue(t.Context(), "fresh human turn")
@@ -702,30 +952,104 @@ func TestRunner_SoftContextHistoryProgress(t *testing.T) {
 	}
 }
 
+func TestRunner_LongSingleTurnCompletedProgress(t *testing.T) {
+	const request = "Preserve each workspace's latest page; inspect completed effects before continuing."
+	var responses []testutil.MockResponse
+	for i := range 77 {
+		usage := testutil.MockUsage(100+i*10, 10)
+		if i == 76 {
+			usage = testutil.MockUsage(110985, 14577)
+		}
+		responses = append(responses, testutil.MockResponse{Events: testutil.MockToolCallResponse(fmt.Sprintf("effect-%d", i), "record", map[string]any{"step": i}, usage)})
+	}
+	responses = append(responses,
+		testutil.MockResponse{Events: testutil.MockTextResponse("Completed effects 0 through 76; preserve the page restoration changes. Do not replay them.", testutil.MockUsage(1000, 30))},
+		testutil.MockResponse{Events: testutil.MockToolCallResponse("verify-after-summary", "verify", map[string]any{}, testutil.MockUsage(1000, 10))},
+		testutil.MockResponse{Events: testutil.MockTextResponse("Page restoration complete.", testutil.MockUsage(1000, 10))},
+	)
+	model := newMockModel(t, testutil.MockConfig{ID: "single-turn-fixture", Responses: responses})
+	var effects atomic.Int32
+	var verified atomic.Int32
+	record := tool.New("record").Execute(func(context.Context, json.RawMessage, tool.CallOptions) (tool.Result, error) {
+		effects.Add(1)
+		return tool.Result{Output: strings.Repeat("completed effect evidence ", 80)}, nil
+	}).Build()
+	verify := tool.New("verify").Execute(func(context.Context, json.RawMessage, tool.CallOptions) (tool.Result, error) {
+		verified.Add(1)
+		return tool.Result{Output: "New verification effect after compaction."}, nil
+	}).Build()
+	a := testAgent(tool.Set{"record": record, "verify": verify})
+	a.MaxSteps = 80
+	r := NewRunner(RunnerOptions{Agent: a, Model: model, ModelLimits: session.ModelLimits{Context: 128000, Output: 8192}, Quiet: true})
+	result, err := r.Run(t.Context(), request)
+	if err != nil {
+		t.Fatalf("completed single-turn progress must compact without replay: effects=%d model_calls=%d error=%v", effects.Load(), len(model.Requests()), err)
+	}
+	if result.Status != RunCompleted || effects.Load() != 77 || verified.Load() != 1 || len(model.Requests()) != 80 {
+		t.Fatalf("status=%s effects=%d verified=%d model_calls=%d", result.Status, effects.Load(), verified.Load(), len(model.Requests()))
+	}
+	final := model.Requests()[78]
+	encoded, err := json.Marshal(final.Messages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encoded), request) || !strings.Contains(string(encoded), "Completed effects 0 through 76") || !strings.Contains(string(encoded), "Do not replay") {
+		t.Fatal("continuation lost the original request or completed progress summary")
+	}
+}
+
 func TestRunner_IrreducibleHardContextStillFails(t *testing.T) {
 	for _, limit := range []int{0, 400000} {
 		t.Run(fmt.Sprint(limit), func(t *testing.T) {
 			model := newMockModel(t, testutil.MockConfig{ID: "fixture", Default: &testutil.MockResponse{Events: testutil.MockTextResponse("over budget", testutil.MockUsage(900000, 1))}})
 			config := session.DefaultCompactionConfig()
 			config.ContextLimit = limit
-			r := NewRunner(RunnerOptions{Agent: testAgent(tool.Set{}), Model: model, ModelLimits: session.ModelLimits{Input: 900000}, CompactionConfig: &config, Quiet: true})
-			result, err := r.Run(t.Context(), "single human turn")
-			if err == nil || result.Status != RunFailed || !strings.Contains(err.Error(), "no older history") || len(model.Requests()) != 1 {
+			r := NewRunner(RunnerOptions{Agent: testAgent(tool.Set{}), Model: model, ModelLimits: session.ModelLimits{Input: 10000}, CompactionConfig: &config, Quiet: true})
+			result, err := r.Run(t.Context(), strings.Repeat("human constraint ", 5000))
+			if !errors.Is(err, session.ErrContextUncompactable) || result.Status != RunFailed || len(model.Requests()) != 0 {
 				t.Fatalf("result=%+v error=%v calls=%d", result, err, len(model.Requests()))
 			}
 		})
 	}
 }
 
+func TestRunner_RepeatedPressureRequiresFreshCompletedProgress(t *testing.T) {
+	var responses []testutil.MockResponse
+	for i := range 3 {
+		responses = append(responses,
+			testutil.MockResponse{Events: testutil.MockToolCallResponse(fmt.Sprint(i), "record", map[string]any{"step": i}, testutil.MockUsage(20000, 10))},
+			testutil.MockResponse{Events: testutil.MockTextResponse(fmt.Sprintf("Completed %d effects.", i+1), testutil.MockUsage(100, 10))},
+		)
+	}
+	responses = append(responses, testutil.MockResponse{Events: testutil.MockTextResponse("All work done.", testutil.MockUsage(100, 10))})
+	model := newMockModel(t, testutil.MockConfig{ID: "repeated-pressure", Responses: responses})
+	var effects atomic.Int32
+	record := tool.New("record").Execute(func(context.Context, json.RawMessage, tool.CallOptions) (tool.Result, error) {
+		effects.Add(1)
+		return tool.Result{Output: strings.Repeat("completed effect evidence ", 100)}, nil
+	}).Build()
+	r := NewRunner(RunnerOptions{Agent: testAgent(tool.Set{"record": record}), Model: model, ModelLimits: session.ModelLimits{Input: 10000}, Quiet: true})
+	result, err := r.Run(t.Context(), "Complete three independent effects without replay.")
+	if err != nil || result.Status != RunCompleted || effects.Load() != 3 || len(model.Requests()) != 7 {
+		t.Fatalf("bounded repeated pressure: error=%v status=%s effects=%d calls=%d", err, result.Status, effects.Load(), len(model.Requests()))
+	}
+	for _, summaryIndex := range []int{3, 5} {
+		encoded, err := json.Marshal(model.Requests()[summaryIndex].Messages)
+		if err != nil || !strings.Contains(string(encoded), "Completed ") {
+			t.Fatal("fresh compaction lost the previous summary")
+		}
+	}
+}
+
 func TestRunner_SoftContextSummaryFailureStillFails(t *testing.T) {
 	summaryErr := errors.New("summary provider failed")
 	model := newMockModel(t, testutil.MockConfig{ID: "fixture", Responses: []testutil.MockResponse{
-		{Events: testutil.MockTextResponse("answer", testutil.MockUsage(399999, 1))},
+		{Events: testutil.MockToolCallResponse("answer", "noop", map[string]any{}, testutil.MockUsage(399999, 1))},
 		{Events: testutil.MockErrorResponse(summaryErr)},
 	}})
 	config := session.DefaultCompactionConfig()
 	config.ContextLimit = 400000
-	r := NewRunner(RunnerOptions{Agent: testAgent(tool.Set{}), Model: model, ModelLimits: session.ModelLimits{Input: 900000}, CompactionConfig: &config, SessionStore: &testStore{messages: []session.Message{{Role: "user", Content: "old question"}, {Role: "assistant", Content: "old answer"}}}, Quiet: true})
+	r := NewRunner(RunnerOptions{Agent: testAgent(tool.Set{"noop": tool.New("noop").Build()}), Model: model, ModelLimits: session.ModelLimits{Input: 900000}, CompactionConfig: &config, SessionStore: &testStore{messages: []session.Message{{Role: "user", Content: "old question"}, {Role: "assistant", Content: "old answer"}}}, Quiet: true})
 	result, err := r.Run(t.Context(), "latest question")
 	if !errors.Is(err, summaryErr) || result.Status != RunFailed || len(model.Requests()) != 2 {
 		t.Fatalf("result=%+v error=%v calls=%d", result, err, len(model.Requests()))
@@ -826,7 +1150,7 @@ func TestRunner_PrunesLiveTranscript(t *testing.T) {
 			}
 			model := newMockModel(t, testutil.MockConfig{ID: "fixture",
 				Responses: []testutil.MockResponse{
-					{Events: testutil.MockToolCallResponse("new", "noop", map[string]any{}, testutil.MockUsage(100_000, 1))},
+					{Events: testutil.MockToolCallResponse("new", "noop", map[string]any{}, testutil.MockUsage(1000, 1))},
 					{Events: testutil.MockTextResponse("done", testutil.MockUsage(10, 2))},
 				}})
 			opts := RunnerOptions{Agent: testAgent(tool.Set{"noop": tool.New("noop").Build()}), Model: model, InitialMessages: history, ModelLimits: session.ModelLimits{Input: 80_000}, Quiet: true}
@@ -909,7 +1233,7 @@ func TestRunner_PruneNoOpPreservesCanonicalInput(t *testing.T) {
 	}
 }
 
-func TestRunner_CompactionRetainsExecutedCurrentTurn(t *testing.T) {
+func TestRunner_CompactionSummarizesExecutedCurrentTurn(t *testing.T) {
 	for _, overlarge := range []bool{false, true} {
 		t.Run(map[bool]string{false: "older prefix", true: "latest turn alone"}[overlarge], func(t *testing.T) {
 			effects := 0
@@ -923,7 +1247,7 @@ func TestRunner_CompactionRetainsExecutedCurrentTurn(t *testing.T) {
 			}
 			model := newMockModel(t, testutil.MockConfig{ID: "fixture", Responses: []testutil.MockResponse{
 				{Events: testutil.MockToolCallResponse("effect", "write", map[string]any{}, testutil.MockUsage(20000, 1))},
-				{Events: testutil.MockTextResponse("older history summary", testutil.MockUsage(10, 2))},
+				{Events: testutil.MockTextResponse("Write done.", testutil.MockUsage(10, 2))},
 				{Events: testutil.MockTextResponse("done", testutil.MockUsage(10, 2))},
 			}})
 			r := NewRunner(RunnerOptions{Agent: testAgent(tool.Set{"write": write}), Model: model, ModelLimits: session.ModelLimits{Input: 10000}, SessionStore: store, Quiet: true})
@@ -931,23 +1255,17 @@ func TestRunner_CompactionRetainsExecutedCurrentTurn(t *testing.T) {
 			if effects != 1 {
 				t.Fatalf("side effects = %d", effects)
 			}
-			if result.Usage.InputTotal() != 20000+map[bool]int{false: 10, true: 0}[overlarge] {
+			if result.Usage.InputTotal() != 20010 {
 				t.Fatalf("reasoning usage: %+v", result.Usage)
-			}
-			if overlarge {
-				if err == nil || !strings.Contains(err.Error(), "no older history") || len(model.Requests()) != 1 {
-					t.Fatalf("uncompactable turn replayed: %v", err)
-				}
-				return
 			}
 			if err != nil || result.Status != RunCompleted || len(model.Requests()) != 3 {
 				t.Fatalf("result %+v, error %v", result, err)
 			}
 			request, _ := json.Marshal(model.Requests()[2].Messages)
-			if !strings.Contains(string(request), "executed exactly once") || !strings.Contains(string(request), "current request") {
+			if !strings.Contains(string(request), "Write done.") || !strings.Contains(string(request), "current request") {
 				t.Fatalf("current actions lost: %s", request)
 			}
-			if len(store.messages) != 5 || !store.messages[0].Summary || store.messages[1].Content != "current request" {
+			if len(store.messages) != 3 || !store.messages[0].Summary || store.messages[1].Content != "current request" {
 				t.Fatalf("checkpoint order: %+v", store.messages)
 			}
 		})
@@ -964,11 +1282,14 @@ func TestRunner_CompactionRejectsOversizedActiveTurn(t *testing.T) {
 	store := &testStore{messages: history}
 	model := newMockModel(t, testutil.MockConfig{ID: "fixture", Default: &testutil.MockResponse{Events: testutil.MockTextResponse("summary", testutil.MockUsage(10, 2))}})
 	r := NewRunner(RunnerOptions{Agent: testAgent(nil), Model: model, ModelLimits: session.ModelLimits{Input: 10000}, SessionStore: store, Quiet: true})
-	if _, err := r.Compact(t.Context()); err == nil || !strings.Contains(err.Error(), "intact latest turn exceed") {
+	if _, err := r.Compact(t.Context()); !errors.Is(err, session.ErrContextUncompactable) {
 		t.Fatalf("oversized active turn: %v", err)
 	}
 	if len(model.Requests()) != 1 || !reflect.DeepEqual(store.messages, history) {
 		t.Fatal("oversized active turn was discarded or model execution resumed")
+	}
+	if !reflect.DeepEqual(r.session.GetMessages(), history) || r.compactionState != nil {
+		t.Fatal("rejected candidate replaced accepted runner history")
 	}
 }
 
@@ -1115,8 +1436,8 @@ func TestRunner_ExitIsTerminalAtContextAndStepLimits(t *testing.T) {
 	a := testAgent(tool.Set{})
 	a.MaxSteps = 1
 	model := newMockModel(t, testutil.MockConfig{ID: "fixture",
-		Default: &testutil.MockResponse{Events: testutil.MockToolCallResponse("exit", "exit", map[string]string{"status": "success", "message": "done"}, testutil.MockUsage(2000, 1))}})
-	r := NewRunner(RunnerOptions{Agent: a, Model: model, ModelLimits: session.ModelLimits{Input: 1000}, ExitState: &tools.ExitState{}, Quiet: true})
+		Default: &testutil.MockResponse{Events: testutil.MockToolCallResponse("exit", "exit", map[string]string{"status": "success", "message": "done"}, testutil.MockUsage(20000, 1))}})
+	r := NewRunner(RunnerOptions{Agent: a, Model: model, ModelLimits: session.ModelLimits{Input: 10000}, ExitState: &tools.ExitState{}, Quiet: true})
 	result, err := r.Run(context.Background(), "go")
 	if err != nil {
 		t.Fatal(err)
@@ -3109,7 +3430,7 @@ func TestRunner_Compact(t *testing.T) {
 		t.Errorf("store.tokensFreed = %d, want %d (store.Compact should receive same value)", store.tokensFreed, result.TokensFreed)
 	}
 
-	// The checkpoint contains the summary followed by the intact latest turn.
+	// The checkpoint contains the summary followed by the verbatim latest input.
 	if len(store.messages) == 0 {
 		t.Fatal("store should have messages after Compact")
 	}
@@ -3219,7 +3540,7 @@ func TestRunner_Compact_NoStore(t *testing.T) {
 func TestRunner_Compact_StoreError(t *testing.T) {
 	compactErr := errors.New("compact store failed")
 	store := &testStore{
-		messages:   []session.Message{{Role: "user", Content: "old"}, {Role: "user", Content: "request"}},
+		messages:   []session.Message{{Role: "user", Content: "completed older history to summarize"}, {Role: "user", Content: "request"}},
 		compactErr: compactErr,
 	}
 	model := newMockModel(t, testutil.MockConfig{ID: "fixture",
@@ -3237,6 +3558,9 @@ func TestRunner_Compact_StoreError(t *testing.T) {
 	}
 	if result != nil {
 		t.Errorf("Compact result = %#v, want nil", result)
+	}
+	if !reflect.DeepEqual(runner.session.GetMessages(), store.messages) || runner.compactionState != nil || runner.canContinue {
+		t.Fatal("failed durable commit replaced accepted runner history or allowed continuation")
 	}
 }
 
