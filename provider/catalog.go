@@ -7,8 +7,8 @@ package provider
 // The catalog is remotely refreshed and has an embedded fallback. The only
 // hand-maintained entries in Sol are reserved providers (overlay.go).
 //
-// Deprecated models (Status == "deprecated") are dropped so they don't surface
-// in pickers / catalogs. Runtime lookups for source-catalog providers use
+// Deprecated and unexecutable models are dropped from picker catalogs.
+// Runtime lookups for source-catalog providers use
 // LoadProviders and still resolve, so configured deprecated models keep running
 // while remaining hidden from the dropdown.
 //
@@ -16,7 +16,7 @@ package provider
 //
 //  1. Start from LoadProviders().
 //  2. Overlay reserved providers with model-free stubs.
-//  3. Drop deprecated entries from every provider in the merged set.
+//  3. Drop deprecated entries and models without supported execution endpoints.
 //
 // The returned map's inner *ModelsDevProvider pointers are clones whenever
 // we touched the provider, so callers can mutate top-level safely. Caches
@@ -41,23 +41,23 @@ func mergeProviderCatalog(base map[string]*ModelsDevProvider) map[string]*Models
 		out[id] = reservedProviderInfo(id, entry)
 	}
 
-	// Step 3: drop deprecated models. We iterate every provider in the
-	// merged set; only providers that actually contain deprecated entries
+	// Step 3: filter picker models. We iterate every provider in the
+	// merged set; only providers that actually contain hidden entries
 	// are cloned (so we don't poison LoadProviders' cache for the rest).
 	for id, p := range out {
-		hasDeprecated := false
+		hasHiddenModels := false
 		for _, m := range p.Models {
-			if m.Status == "deprecated" {
-				hasDeprecated = true
+			if m.Status == "deprecated" || unsupportedModel(p, m) {
+				hasHiddenModels = true
 				break
 			}
 		}
-		if !hasDeprecated {
+		if !hasHiddenModels {
 			continue
 		}
 		clone := cloneProvider(p)
 		for mid, m := range clone.Models {
-			if m.Status == "deprecated" {
+			if m.Status == "deprecated" || unsupportedModel(p, m) {
 				delete(clone.Models, mid)
 			}
 		}
@@ -65,6 +65,11 @@ func mergeProviderCatalog(base map[string]*ModelsDevProvider) map[string]*Models
 	}
 
 	return out
+}
+
+func unsupportedModel(p *ModelsDevProvider, m ModelInfo) bool {
+	_, reason := executionEndpoint(p.ID, p.API, m)
+	return reason != ""
 }
 
 func reservedProviderInfo(id string, entry reservedProvider) *ModelsDevProvider {

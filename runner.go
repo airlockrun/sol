@@ -34,9 +34,10 @@ type Runner struct {
 	agent *agent.Agent
 
 	// Provider/model identity and the context budget.
-	providerID  string
-	modelID     string
-	modelLimits session.ModelLimits
+	providerID           string
+	modelID              string
+	modelLimits          session.ModelLimits
+	prepareModelMessages func(context.Context, []goai.Message) ([]goai.Message, error)
 
 	// Runtime options
 	apiKey                      string
@@ -170,6 +171,15 @@ type RunnerOptions struct {
 	// Ignored when SessionStore is set.
 	InitialMessages []goai.Message
 
+	// PrepareModelMessages transforms an owned copy of projected canonical history
+	// for main-model requests only, before redaction and budget admission. It must
+	// be deterministic and side-effect-free: pruning/compaction can invoke it more
+	// than once. Returned messages are model context, never persisted or executed.
+	// The admitted snapshot is dispatched without another invocation. The callback
+	// transfers ownership of its result and must not retain or mutate it afterward.
+	// It must honor context cancellation. Nil leaves canonical projection unchanged.
+	PrepareModelMessages func(context.Context, []goai.Message) ([]goai.Message, error)
+
 	// SessionStore provides pluggable message persistence. When set, messages
 	// are loaded from the store (instead of InitialMessages) and new messages
 	// are persisted after each step. The store must be pre-scoped to a single
@@ -290,6 +300,7 @@ func NewRunner(opts RunnerOptions) *Runner {
 		providerID:                  providerID,
 		modelID:                     modelID,
 		modelLimits:                 opts.ModelLimits,
+		prepareModelMessages:        opts.PrepareModelMessages,
 		apiKey:                      opts.APIKey,
 		baseURL:                     opts.BaseURL,
 		httpClient:                  opts.HTTPClient,
@@ -453,15 +464,19 @@ func (r *Runner) Run(ctx context.Context, prompt string) (*RunResult, error) {
 			r.stopForSafeBoundaryError(ctx, result, err)
 			return result, err
 		}
-		if err := r.compactBeforeModel(ctx, systemPrompt); err != nil {
+		modelMessages, err := r.compactBeforeModel(ctx, systemPrompt)
+		if err != nil {
 			result.Status = RunFailed
+			if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+				result.Status = RunCancelled
+			}
 			result.Messages = r.copyMessages()
 			result.NewMessages = r.copyNewMessages()
 			result.CompactionState = r.compactionState
 			result.Error = err
 			return result, err
 		}
-		stepResult, err := r.runStep(ctx)
+		stepResult, err := r.runStep(ctx, modelMessages)
 		if err != nil {
 			// Check for suspension (permission/question needed)
 			if suspResult, ok := r.handleSuspension(err, stepResult, result); ok {
@@ -660,6 +675,13 @@ func (r *Runner) Compact(ctx context.Context) (*CompactResult, error) {
 	// No turn has run yet so there's no LLM-reported token count. Estimate
 	// from the loaded history so compactNow's preTokens is meaningful.
 	r.session.Tokens = session.Tokens{Input: session.EstimateMessagesTokens(history)}
+	if r.prepareModelMessages != nil {
+		prepared, err := r.prepareMessages(ctx, r.messages)
+		if err != nil {
+			return nil, err
+		}
+		r.session.Tokens = session.Tokens{Input: session.EstimateMessagesTokens(session.FromGoAIMessages(prepared))}
+	}
 
 	tokensFreed, err := r.compactNow(ctx, systemPrompt)
 	if err != nil {
@@ -723,7 +745,11 @@ func (r *Runner) compactNow(ctx context.Context, systemPrompt string) (int, erro
 		}
 		compactedMsgs = r.modelHistory(candidate.GetMessages())
 		modelMessages = append([]goai.Message{goai.NewSystemMessage(systemPrompt)}, compactedMsgs...)
-		candidate.Tokens = session.Tokens{Input: session.EstimateMessagesTokens(session.FromGoAIMessages(modelMessages))}
+		prepared, err := r.prepareMessages(ctx, modelMessages)
+		if err != nil {
+			return 0, err
+		}
+		candidate.Tokens = session.Tokens{Input: session.EstimateMessagesTokens(session.FromGoAIMessages(prepared))}
 		if !candidate.ModelLimits.ExceedsInputBudget(candidate.Tokens.Input) {
 			break
 		}
@@ -731,7 +757,11 @@ func (r *Runner) compactNow(ctx context.Context, systemPrompt string) (int, erro
 			return 0, fmt.Errorf("%w: compacted history exceeds model input limit", session.ErrContextUncompactable)
 		}
 	}
-	tokensFreed := max(0, preTokens-session.EstimateMessagesTokens(candidate.GetMessages()))
+	postTokens := session.EstimateMessagesTokens(candidate.GetMessages())
+	if r.prepareModelMessages != nil {
+		postTokens = candidate.Tokens.Input
+	}
+	tokensFreed := max(0, preTokens-postTokens)
 	if r.store != nil {
 		postCheckpoint := candidate.GetMessages()
 		storeCtx, storeCancel := context.WithTimeout(ctx, r.maintenanceTimeout)
@@ -903,15 +933,19 @@ func (r *Runner) Continue(ctx context.Context, prompt string) (*RunResult, error
 			r.stopForSafeBoundaryError(ctx, result, err)
 			return result, err
 		}
-		if err := r.compactBeforeModel(ctx, systemPrompt); err != nil {
+		modelMessages, err := r.compactBeforeModel(ctx, systemPrompt)
+		if err != nil {
 			result.Status = RunFailed
+			if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+				result.Status = RunCancelled
+			}
 			result.Messages = r.copyMessages()
 			result.NewMessages = r.copyNewMessages()
 			result.CompactionState = r.compactionState
 			result.Error = err
 			return result, err
 		}
-		stepResult, err := r.runStep(ctx)
+		stepResult, err := r.runStep(ctx, modelMessages)
 		if err != nil {
 			if suspResult, ok := r.handleSuspension(err, stepResult, result); ok {
 				if _, boundaryErr := r.applySafeBoundary(ctx, BoundarySuspended); boundaryErr != nil {
@@ -1054,28 +1088,46 @@ func (r *Runner) stopForSafeBoundaryError(ctx context.Context, result *RunResult
 
 // compactBeforeModel prepares admitted input before the main-model step.
 // Compaction failures are terminal, not interrupted main-model responses.
-func (r *Runner) compactBeforeModel(ctx context.Context, systemPrompt string) error {
+func (r *Runner) compactBeforeModel(ctx context.Context, systemPrompt string) ([]goai.Message, error) {
 	// Safe-boundary admission is complete. Estimate the projected input before
 	// dispatch, including loaded history and newly admitted human input. Keep
 	// reported usage intact; the probe owns no accepted runner state.
 	probe := session.NewWithOptions(session.SessionOptions{ID: r.session.ID, AgentName: r.session.AgentName, ModelID: r.session.ModelID, Limits: r.session.ModelLimits, CompactionConfig: &r.session.CompactionConfig})
+	defer probe.Cancel()
+	messages, err := r.prepareMessages(ctx, r.messages)
+	if err != nil {
+		return nil, err
+	}
 	probe.Messages = r.session.GetMessages()
-	probe.Tokens = session.Tokens{Input: session.EstimateMessagesTokens(session.FromGoAIMessages(r.messages))}
+	probe.Tokens = session.Tokens{Input: session.EstimateMessagesTokens(session.FromGoAIMessages(messages))}
 	if probe.IsOverflow() && r.prune() > 0 {
+		messages, err = r.prepareMessages(ctx, r.messages)
+		if err != nil {
+			return nil, err
+		}
 		probe.Messages = r.session.GetMessages()
-		probe.Tokens = session.Tokens{Input: session.EstimateMessagesTokens(session.FromGoAIMessages(r.messages))}
+		probe.Tokens = session.Tokens{Input: session.EstimateMessagesTokens(session.FromGoAIMessages(messages))}
 	}
 	needed := probe.AutomaticCompactionNeeded()
 	probe.Cancel()
 	if needed {
 		_, err := r.compactAutomatically(ctx, systemPrompt)
-		return err
+		if err != nil {
+			return nil, err
+		}
+		messages, err = r.prepareMessages(ctx, r.messages)
+		if err != nil {
+			return nil, err
+		}
 	}
-	return nil
+	if r.prepareModelMessages != nil && r.session.ModelLimits.ExceedsInputBudget(session.EstimateMessagesTokens(session.FromGoAIMessages(messages))) {
+		return nil, fmt.Errorf("%w: prepared messages exceed model input limit", session.ErrContextUncompactable)
+	}
+	return messages, nil
 }
 
 // runStep executes a single step of the thinking loop.
-func (r *Runner) runStep(ctx context.Context) (result *StepResult, runErr error) {
+func (r *Runner) runStep(ctx context.Context, llmMessages []goai.Message) (result *StepResult, runErr error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	// Inject scoped bus and managers into context for tools
@@ -1123,12 +1175,6 @@ func (r *Runner) runStep(ctx context.Context) (result *StepResult, runErr error)
 
 	// Get provider-specific options
 	providerOpts := provider.ProviderOptions(r.providerID, r.modelID, r.sessionID)
-
-	// Apply the agent's Redactor (sensitive-substring stripper)
-	// before the messages leave the agent. agentsdk wires this from
-	// its sensitiveSet. Best-effort; covers system prompt, env prompt,
-	// and history because all three are baked into r.messages.
-	llmMessages := coalesceConsecutiveUser(redactMessages(r.messages, r.agent.Redactor))
 
 	executor := r.executor
 	if executor == nil {

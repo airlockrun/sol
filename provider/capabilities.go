@@ -12,6 +12,9 @@ const (
 	KindSpeech        ModelKind = "speech"        // text-to-speech
 	KindTranscription ModelKind = "transcription" // speech-to-text
 	KindReranking     ModelKind = "reranking"
+	KindRealtime      ModelKind = "realtime"
+	KindDecision      ModelKind = "decision"
+	KindExtraction    ModelKind = "extraction"
 )
 
 // Capability constants. These are the strings exposed over the API and used
@@ -80,8 +83,8 @@ func (c CapabilitySet) List() []string {
 	return out
 }
 
-// CapabilitiesFromModel derives the capability set for a single model from
-// its kind plus its catalog modality list.
+// CapabilitiesFromModel projects source declarations, not transport support.
+// Pickers use ExecutableCapabilities to intersect them with registered adapters.
 // Search is never set at the model level — it's a provider capability (see
 // ProviderCapabilities).
 //
@@ -118,8 +121,29 @@ func CapabilitiesFromModel(m ModelInfo) CapabilitySet {
 	return cs
 }
 
+// ExecutableCapabilities intersects source declarations with registered
+// transports. Output modalities alone do not install an image adapter.
+func ExecutableCapabilities(p *ModelsDevProvider, m ModelInfo) CapabilitySet {
+	if p == nil {
+		panic("provider: capability provider is required")
+	}
+	if _, reason := executionEndpoint(p.ID, p.API, m); reason != "" {
+		return CapabilitySet{}
+	}
+	cs := CapabilitiesFromModel(m)
+	if cs.ImageGen && m.Kind == KindLanguage {
+		probe, ok := executionModelForKind(p.ID, m, KindImage)
+		if !ok {
+			cs.ImageGen = false
+		} else if _, reason := executionEndpoint(p.ID, p.API, probe); reason != "" {
+			cs.ImageGen = false
+		}
+	}
+	return cs
+}
+
 // ProviderCapabilities returns declared capabilities for reserved providers.
-// For catalog providers it unions capabilities across every model, then ORs in
+// For catalog providers it unions executable capabilities, then ORs in
 // "search" when the provider has a web-search backend (SearchBackend). Search
 // is a provider feature, not derivable from any single model's modalities.
 //
@@ -138,7 +162,7 @@ func ProviderCapabilities(p *ModelsDevProvider) CapabilitySet {
 		return cs
 	}
 	for _, m := range p.Models {
-		mc := CapabilitiesFromModel(m)
+		mc := ExecutableCapabilities(p, m)
 		cs.Text = cs.Text || mc.Text
 		cs.Vision = cs.Vision || mc.Vision
 		cs.ImageGen = cs.ImageGen || mc.ImageGen

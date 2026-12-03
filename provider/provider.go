@@ -92,7 +92,12 @@ type ProxyOptions struct {
 // CreateModel creates a language model from provider and model IDs.
 // This is the main entry point for getting a model instance.
 func CreateModel(providerID, modelID string, opts Options) stream.Model {
-	m := createProvider(providerID, opts).Model(modelID)
+	opts, protocol, ok := modelEndpointOptions(providerID, modelID, KindLanguage, opts)
+	if !ok {
+		return nil
+	}
+	p := createProvider(providerID, opts)
+	m := languageModelForProtocol(p, providerID, modelID, protocol)
 	if m == nil {
 		return nil
 	}
@@ -103,6 +108,18 @@ func CreateModel(providerID, modelID string, opts Options) stream.Model {
 		modalities = &ModelModalities{Input: append([]string(nil), modalities.Input...)}
 	}
 	return &inputModel{Model: m, modalities: modalities}
+}
+
+func languageModelForProtocol(p provider.Provider, providerID, modelID, protocol string) stream.Model {
+	if protocol == "chat-completions" {
+		switch providerID {
+		case "openai":
+			return p.(*openai.Provider).Chat(modelID)
+		case "xai":
+			return p.(*xai.Provider).Chat(modelID)
+		}
+	}
+	return p.Model(modelID)
 }
 
 // CreateProxyModel creates a model that proxies LLM calls through an Airlock-compatible endpoint.
@@ -154,6 +171,9 @@ var providerFactories = map[string]providerFactory{
 	},
 	"groq": func(o Options) provider.Provider { return groq.New(groq.Options{APIKey: o.APIKey, BaseURL: o.BaseURL}) },
 	"fireworks": func(o Options) provider.Provider {
+		return fireworks.New(fireworks.Options{APIKey: o.APIKey, BaseURL: o.BaseURL})
+	},
+	"fireworks-ai": func(o Options) provider.Provider {
 		return fireworks.New(fireworks.Options{APIKey: o.APIKey, BaseURL: o.BaseURL})
 	},
 	"cerebras": func(o Options) provider.Provider {
@@ -298,21 +318,37 @@ func createProvider(providerID string, opts Options) provider.Provider {
 
 // CreateImageModel creates an image generation model from provider and model IDs.
 func CreateImageModel(providerID, modelID string, opts Options) model.ImageModel {
+	opts, _, ok := modelEndpointOptions(providerID, modelID, KindImage, opts)
+	if !ok {
+		return nil
+	}
 	return createProvider(providerID, opts).ImageModel(modelID)
 }
 
 // CreateEmbeddingModel creates an embedding model from provider and model IDs.
 func CreateEmbeddingModel(providerID, modelID string, opts Options) model.EmbeddingModel {
+	opts, _, ok := modelEndpointOptions(providerID, modelID, KindEmbedding, opts)
+	if !ok {
+		return nil
+	}
 	return createProvider(providerID, opts).EmbeddingModel(modelID)
 }
 
 // CreateSpeechModel creates a text-to-speech model from provider and model IDs.
 func CreateSpeechModel(providerID, modelID string, opts Options) model.SpeechModel {
+	opts, _, ok := modelEndpointOptions(providerID, modelID, KindSpeech, opts)
+	if !ok {
+		return nil
+	}
 	return createProvider(providerID, opts).SpeechModel(modelID)
 }
 
 // CreateTranscriptionModel creates a speech-to-text model from provider and model IDs.
 func CreateTranscriptionModel(providerID, modelID string, opts Options) model.TranscriptionModel {
+	opts, _, ok := modelEndpointOptions(providerID, modelID, KindTranscription, opts)
+	if !ok {
+		return nil
+	}
 	return createProvider(providerID, opts).TranscriptionModel(modelID)
 }
 

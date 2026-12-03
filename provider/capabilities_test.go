@@ -179,14 +179,14 @@ func TestProviderCapabilities(t *testing.T) {
 		{
 			// "nosearch" is not in searchBackends, so no Search is added.
 			name: "single text model, no search backend",
-			p: &ModelsDevProvider{ID: "nosearch", Models: map[string]ModelInfo{
+			p: &ModelsDevProvider{ID: "nosearch", API: "https://gateway.example/v1", Models: map[string]ModelInfo{
 				"a": textModel,
 			}},
 			want: CapabilitySet{Text: true},
 		},
 		{
 			name: "multi-model union",
-			p: &ModelsDevProvider{ID: "nosearch", Models: map[string]ModelInfo{
+			p: &ModelsDevProvider{ID: "deepinfra", Models: map[string]ModelInfo{
 				"a": textModel,
 				"b": visionModel,
 				"c": imgGenModel,

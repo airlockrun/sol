@@ -105,8 +105,8 @@ func containsAny(s string, toks []string) bool {
 }
 
 func inputCost(m provider.ModelInfo) float64 {
-	if m.Cost == nil {
+	if m.Cost == nil || m.Cost.Input == nil {
 		return math.MaxFloat64
 	}
-	return m.Cost.Input
+	return *m.Cost.Input
 }

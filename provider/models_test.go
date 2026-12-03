@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -115,7 +116,6 @@ func TestFetchCatalogRejectsInvalidResponses(t *testing.T) {
 		{name: "http error", status: http.StatusBadGateway, body: "bad gateway"},
 		{name: "malformed", status: http.StatusOK, body: `{`},
 		{name: "undersized", status: http.StatusOK, body: string(testCatalogJSON(t))},
-		{name: "oversized", status: http.StatusOK, body: strings.Repeat(" ", maxCatalogResponseSize+1)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -131,8 +131,32 @@ func TestFetchCatalogRejectsInvalidResponses(t *testing.T) {
 	}
 }
 
+type catalogPaddingReader struct{ read int64 }
+
+func (r *catalogPaddingReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = ' '
+	}
+	r.read += int64(len(p))
+	return len(p), nil
+}
+
+func TestFetchCatalogBoundsResponse(t *testing.T) {
+	padding := &catalogPaddingReader{}
+	client := &http.Client{Transport: testRoundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(padding)}, nil
+	})}
+	if _, _, _, err := fetchCatalog(context.Background(), client, "https://fixture.invalid/models.json", ""); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("oversized response error = %v", err)
+	}
+	if padding.read != MaxCatalogResponseSize+1 {
+		t.Fatalf("read %d bytes", padding.read)
+	}
+}
+
 func TestModelInfoRoundTrip(t *testing.T) {
-	want := ModelInfo{ID: "model", Name: "Model", Kind: KindSpeech, Cost: &ModelCost{Input: 1}, Limit: &ModelLimit{Context: 100}}
+	input := 1.0
+	want := ModelInfo{ID: "model", Name: "Model", Kind: KindSpeech, Cost: &ModelCost{Input: &input}, Limit: &ModelLimit{Context: 100}}
 	data, err := json.Marshal(want)
 	if err != nil {
 		t.Fatal(err)
@@ -141,7 +165,7 @@ func TestModelInfoRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(data, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.ID != want.ID || got.Kind != want.Kind || got.Cost.Input != want.Cost.Input {
+	if got.ID != want.ID || got.Kind != want.Kind || *got.Cost.Input != *want.Cost.Input {
 		t.Fatalf("round trip = %+v, want %+v", got, want)
 	}
 }
