@@ -3,6 +3,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,23 +22,75 @@ import (
 // uncancellable partial header read can leak a goroutine into the test process.
 func runReadFIFOChild(t *testing.T, path, mode string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
+	listener := listenTestChild(t)
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestReadFIFOHelperProcess$")
 	cmd.WaitDelay = time.Second
 	for _, variable := range os.Environ() {
 		name, _, _ := strings.Cut(variable, "=")
-		if name != "SOL_READ_FIFO_PATH" && name != "SOL_READ_FIFO_MODE" {
+		if name != "SOL_READ_FIFO_PATH" && name != "SOL_READ_FIFO_MODE" && name != testChildReadyAddress {
 			cmd.Env = append(cmd.Env, variable)
 		}
 	}
-	cmd.Env = append(cmd.Env, "SOL_READ_FIFO_PATH="+path, "SOL_READ_FIFO_MODE="+mode)
-	output, err := cmd.CombinedOutput()
-	if ctx.Err() != nil {
-		t.Fatalf("FIFO operation did not terminate within its cleanup deadline: %s", output)
+	cmd.Env = append(cmd.Env, "SOL_READ_FIFO_PATH="+path, "SOL_READ_FIFO_MODE="+mode, testChildReadyAddress+"="+listener.Addr().String())
+	var output bytes.Buffer
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
 	}
-	if err != nil {
-		t.Fatalf("FIFO child failed: %v\n%s", err, output)
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	waited := false
+	defer func() {
+		cancel()
+		if !waited {
+			err := <-done
+			t.Logf("FIFO child reaped during cleanup: %v\n%s", err, &output)
+		}
+	}()
+	startup, stopStartup := context.WithTimeout(ctx, testChildStartupTimeout)
+	defer stopStartup()
+	var child testChildReadiness
+	select {
+	case child = <-acceptTestChild(startup, listener):
+		if child.err != nil {
+			if startup.Err() != nil {
+				t.Fatalf("FIFO child startup deadline: %v", startup.Err())
+			}
+			t.Fatal(child.err)
+		}
+	case err := <-done:
+		waited = true
+		t.Fatalf("FIFO child exited before readiness: %v\n%s", err, &output)
+	case <-startup.Done():
+		t.Fatalf("FIFO child startup deadline: %v", startup.Err())
+	}
+	defer child.conn.Close()
+	started := time.Now()
+	operation := time.NewTimer(5 * time.Second)
+	defer operation.Stop()
+	if err := child.conn.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := child.conn.Write([]byte{'G'}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		waited = true
+		if time.Since(started) > 5*time.Second {
+			t.Fatalf("FIFO operation exceeded its five-second cleanup deadline: %s", &output)
+		}
+		if err != nil {
+			t.Fatalf("FIFO child failed: %v\n%s", err, &output)
+		}
+	case <-operation.C:
+		cancel()
+		<-done
+		waited = true
+		t.Fatalf("FIFO operation did not terminate within its five-second cleanup deadline: %s", &output)
 	}
 }
 
@@ -46,6 +99,7 @@ func TestReadFIFOHelperProcess(t *testing.T) {
 	if path == "" {
 		return
 	}
+	awaitTestChildGo(t)
 	mode := os.Getenv("SOL_READ_FIFO_MODE")
 	if mode == "open replaced path" {
 		file, err := openReadFile(path)

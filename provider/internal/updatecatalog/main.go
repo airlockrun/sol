@@ -13,8 +13,6 @@ import (
 	"github.com/airlockrun/sol/provider"
 )
 
-const maxCatalogSize = 16 << 20
-
 func main() {
 	output := flag.String("output", "", "output catalog path")
 	flag.Parse()
@@ -32,12 +30,12 @@ func main() {
 	if resp.StatusCode != http.StatusOK {
 		fatal(fmt.Errorf("catalog returned status %d", resp.StatusCode))
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxCatalogSize+1))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, provider.MaxCatalogResponseSize+1))
 	if err != nil {
 		fatal(err)
 	}
-	if len(raw) > maxCatalogSize {
-		fatal(fmt.Errorf("catalog exceeds %d bytes", maxCatalogSize))
+	if len(raw) > provider.MaxCatalogResponseSize {
+		fatal(fmt.Errorf("catalog exceeds %d bytes", provider.MaxCatalogResponseSize))
 	}
 	if err := provider.ValidateCatalogJSON(raw); err != nil {
 		fatal(err)
@@ -46,6 +44,9 @@ func main() {
 	var formatted bytes.Buffer
 	if err := jsonIndent(&formatted, raw); err != nil {
 		fatal(err)
+	}
+	if formatted.Len() > provider.MaxCatalogResponseSize {
+		fatal(fmt.Errorf("formatted catalog exceeds %d bytes", provider.MaxCatalogResponseSize))
 	}
 	if err := os.WriteFile(*output, formatted.Bytes(), 0o644); err != nil {
 		fatal(err)

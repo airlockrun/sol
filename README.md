@@ -428,6 +428,48 @@ The `sol` package is what airlock embeds for in-process agent execution. Run the
 
 See `cmd/sol/main.go` and `cmd/toolserver/main.go` in this repo for full examples.
 
+### Model-only context preparation
+
+`RunnerOptions.PrepareModelMessages` is an optional
+`func(context.Context, []goai.Message) ([]goai.Message, error)` for preparing main
+model context without changing canonical conversation history. It receives an
+owned copy of projected history, including current system instructions. The host
+is responsible for preserving needed instructions and provider-compatible context.
+Returned messages are not transcript entries, tool invocations or audit receipts.
+
+The callback must be deterministic, side-effect-free and cancellation-aware. It
+can run again after pruning or compaction and during candidate-fit checks; it is
+not an exactly-once operation. Do not fetch data, execute tools or record usage in
+it. Returning transfers ownership: do not retain or subsequently mutate the slice
+or nested values. Copies preserve concrete metadata/number types and opaque IDs;
+immutable strings, including inline file contents, are shared. Unsupported mutable
+opaque values (functions, channels, unsafe pointers or private reference-bearing
+struct fields) fail preparation rather than leaking canonical mutable state.
+
+Sol applies outbound redaction/coalescing, estimates the complete prepared
+snapshot before main dispatch, and dispatches that exact admitted snapshot without
+invoking the callback again. Pruned and compacted contexts are prepared again.
+Compacted candidates must fit with preparation before their canonical checkpoint
+is committed. Main context that cannot fit a known input capacity fails with
+`session.ErrContextUncompactable`; disabling automatic compaction does not permit
+an oversized prepared request. Existing unknown-capacity rules still apply:
+automatic compaction requires a usable explicit or catalog budget, while disabled
+automatic compaction cannot prove capacity for unknown models. No capacity default
+or hidden reservation is introduced.
+
+Preparation applies to Run, Continue and the model step after permission resume,
+not tool-less summary/maintenance requests. Canonical stores, RunResult history,
+compaction checkpoints and pending execution groups exclude model-only context.
+New tool-call examples require complete matching results and distinct nonempty
+IDs. Existing canonical interrupted groups may remain pending; preparation cannot
+create orphan results, remove settled results while leaving calls pending, or add
+occurrences that collide with canonical tool identities. Errors are terminal
+preparation failures, not retryable provider errors. Provider-reported usage and
+cumulative input budgets remain unchanged and receive no extra synthetic charge.
+
+Child runners do not implicitly inherit a parent's preparation callback. Configure
+each runner explicitly for its own model context and capabilities.
+
 ### Native image reads
 
 The `read` tool opens PNG, JPEG, GIF, and WebP files as native image attachments.

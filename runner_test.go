@@ -178,6 +178,55 @@ func newMockModel(t testing.TB, config testutil.MockConfig) *testutil.MockModel 
 	return m
 }
 
+func TestRunner_UnavailableToolCorrection(t *testing.T) {
+	for _, budget := range []int{1, 3} {
+		t.Run(fmt.Sprint(budget), func(t *testing.T) {
+			var effects int
+			tools := tool.Set{"run_js": tool.New("run_js").Schema(json.RawMessage(`{"type":"object"}`)).Execute(func(_ context.Context, _ json.RawMessage, _ tool.CallOptions) (tool.Result, error) {
+				effects++
+				return tool.Result{Output: "corrected result"}, nil
+			}).Build()}
+			model := newMockModel(t, testutil.MockConfig{ID: "correction", Responses: []testutil.MockResponse{
+				{Events: []stream.Event{
+					{Type: stream.EventToolCall, Data: stream.ToolCallEvent{ToolCallID: "unknown", ToolName: "platform.inspectApp", Input: json.RawMessage(`{"invalid":`)}},
+					{Type: stream.EventFinish, Data: stream.FinishEvent{FinishReason: stream.FinishReasonToolCalls}},
+				}},
+				{ToolCalls: []stream.ToolCall{{ID: "corrected", Name: "run_js", Input: json.RawMessage(`{"code":"return 1","description":"Read value"}`)}}},
+				{Text: "done"},
+			}})
+			a := testAgent(tools)
+			a.MaxSteps = budget
+			store := &testStore{}
+			runner := NewRunner(RunnerOptions{Agent: a, Model: model, SessionStore: store, Quiet: true})
+			result, err := runner.Run(t.Context(), "inspect")
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantStatus, wantEffects := RunStepLimitReached, 0
+			if budget == 3 {
+				wantStatus, wantEffects = RunCompleted, 1
+			}
+			if result.Status != wantStatus || len(model.Requests()) != budget || effects != wantEffects {
+				t.Fatalf("status=%s requests=%d effects=%d", result.Status, len(model.Requests()), effects)
+			}
+			var paired bool
+			for _, msg := range session.MessagesToGoAI(store.messages) {
+				if _, err := json.Marshal(msg); err != nil {
+					t.Fatalf("persisted invalid JSON: %v", err)
+				}
+				for _, part := range msg.Content.Parts {
+					if p, ok := part.(message.ToolResultPart); ok && p.ToolCallID == "unknown" {
+						paired = p.ToolName == "platform.inspectApp" && message.ToolOutcome(p.Output) == "error" && strings.Contains(message.ToolOutputText(p.Output), "run_js")
+					}
+				}
+			}
+			if !paired {
+				t.Fatal("unavailable call has no durable matching error result")
+			}
+		})
+	}
+}
+
 // testStore is a simple in-memory session store that records appended messages.
 type testStore struct {
 	messages    []session.Message
@@ -305,6 +354,11 @@ func TestRunnerSafeBoundaryBeforeModelAdmission(t *testing.T) {
 	for _, entry := range []string{"Run", "Continue"} {
 		t.Run(entry, func(t *testing.T) {
 			runner, model, store := safeBoundaryTestRunner(t, entry, []testutil.MockResponse{{Text: "done"}})
+			preparedSteering := false
+			runner.prepareModelMessages = func(_ context.Context, messages []goai.Message) ([]goai.Message, error) {
+				preparedSteering = strings.Contains(messages[len(messages)-1].Content.Text, "before model")
+				return modelExample(messages, 0), nil
+			}
 			runner.boundaryHook = func(ctx context.Context, boundary SafeBoundary) ([]session.Message, error) {
 				if boundary != BoundaryBeforeModel {
 					return nil, nil
@@ -317,7 +371,7 @@ func TestRunnerSafeBoundaryBeforeModelAdmission(t *testing.T) {
 				invoke = runner.Continue
 			}
 			result, err := invoke(t.Context(), "start")
-			if err != nil || result.Status != RunCompleted || len(model.Requests()) != 1 {
+			if err != nil || result.Status != RunCompleted || len(model.Requests()) != 1 || !preparedSteering {
 				t.Fatalf("result = %+v, error = %v, calls = %d", result, err, len(model.Requests()))
 			}
 			request := model.Requests()[0]
@@ -1204,7 +1258,11 @@ func TestRunner_PrunesLiveTranscript(t *testing.T) {
 					{Events: testutil.MockToolCallResponse("new", "noop", map[string]any{}, testutil.MockUsage(1000, 1))},
 					{Events: testutil.MockTextResponse("done", testutil.MockUsage(10, 2))},
 				}})
-			opts := RunnerOptions{Agent: testAgent(tool.Set{"noop": tool.New("noop").Build()}), Model: model, InitialMessages: history, ModelLimits: session.ModelLimits{Input: 80_000}, Quiet: true}
+			opts := RunnerOptions{Agent: testAgent(tool.Set{"noop": tool.New("noop").Build()}), Model: model, InitialMessages: history, ModelLimits: session.ModelLimits{Input: 80_000}, Quiet: true,
+				PrepareModelMessages: func(_ context.Context, messages []goai.Message) ([]goai.Message, error) {
+					return modelExample(messages, 0), nil
+				},
+			}
 			if persisted {
 				opts.SessionStore = &testStore{messages: session.FromGoAIMessages(history)}
 			}

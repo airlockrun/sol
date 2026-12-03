@@ -15,10 +15,11 @@ import (
 )
 
 const (
-	CatalogURL             = "https://models.airlock.run/models.json"
-	RefreshInterval        = 12 * time.Hour
-	failedRefreshRetry     = 5 * time.Minute
-	maxCatalogResponseSize = 16 << 20
+	CatalogURL         = "https://models.airlock.run/models.json"
+	RefreshInterval    = 12 * time.Hour
+	failedRefreshRetry = 5 * time.Minute
+	// MaxCatalogResponseSize bounds fetched, validated and embedded catalog bytes.
+	MaxCatalogResponseSize = 64 * 1024 * 1024
 	minimumProviderCount   = 100
 	minimumModelCount      = 1000
 )
@@ -37,20 +38,23 @@ type ModelsDevProvider struct {
 
 // ModelInfo represents a model in the Airlock catalog.
 type ModelInfo struct {
-	ID           string           `json:"id"`
-	Name         string           `json:"name"`
-	Kind         ModelKind        `json:"kind,omitempty"`
-	Family       string           `json:"family,omitempty"`
-	ReleaseDate  string           `json:"release_date,omitempty"`
-	Attachment   bool             `json:"attachment,omitempty"`
-	Reasoning    bool             `json:"reasoning,omitempty"`
-	Temperature  bool             `json:"temperature,omitempty"`
-	ToolCall     bool             `json:"tool_call,omitempty"`
-	Modalities   *ModelModalities `json:"modalities,omitempty"`
-	Cost         *ModelCost       `json:"cost,omitempty"`
-	Limit        *ModelLimit      `json:"limit,omitempty"`
-	Status       string           `json:"status,omitempty"`
-	Experimental json.RawMessage  `json:"experimental,omitempty"`
+	ID                string           `json:"id"`
+	Name              string           `json:"name"`
+	Kind              ModelKind        `json:"kind,omitempty"`
+	Family            string           `json:"family,omitempty"`
+	ReleaseDate       string           `json:"release_date,omitempty"`
+	Attachment        bool             `json:"attachment,omitempty"`
+	Reasoning         bool             `json:"reasoning,omitempty"`
+	Temperature       bool             `json:"temperature,omitempty"`
+	ToolCall          bool             `json:"tool_call,omitempty"`
+	Modalities        *ModelModalities `json:"modalities,omitempty"`
+	Cost              *ModelCost       `json:"cost,omitempty"`
+	Limit             *ModelLimit      `json:"limit,omitempty"`
+	Status            string           `json:"status,omitempty"`
+	Experimental      json.RawMessage  `json:"experimental,omitempty"`
+	PricingQuality    string           `json:"pricing_quality,omitempty"`
+	ModelsDevV2       *ModelMetadataV2 `json:"modelsdev_v2,omitempty"`
+	UnsupportedReason string           `json:"unsupported_reason,omitempty"`
 }
 
 type ModelModalities struct {
@@ -71,10 +75,10 @@ func (m *ModelModalities) SupportsInput(modality string) bool {
 }
 
 type ModelCost struct {
-	Input      float64 `json:"input"`
-	Output     float64 `json:"output"`
-	CacheRead  float64 `json:"cache_read,omitempty"`
-	CacheWrite float64 `json:"cache_write,omitempty"`
+	Input      *float64 `json:"input,omitempty"`
+	Output     *float64 `json:"output,omitempty"`
+	CacheRead  *float64 `json:"cache_read,omitempty"`
+	CacheWrite *float64 `json:"cache_write,omitempty"`
 }
 
 type ModelLimit struct {
@@ -106,6 +110,9 @@ func mustDecodeEmbeddedCatalog() map[string]*ModelsDevProvider {
 }
 
 func decodeCatalog(data []byte, enforceSizeFloor bool) (map[string]*ModelsDevProvider, error) {
+	if len(data) > MaxCatalogResponseSize {
+		return nil, fmt.Errorf("catalog exceeds %d bytes", MaxCatalogResponseSize)
+	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	var providers map[string]*ModelsDevProvider
 	if err := decoder.Decode(&providers); err != nil {
@@ -163,8 +170,14 @@ func validateCatalog(providers map[string]*ModelsDevProvider, enforceSizeFloor b
 					}
 				}
 			}
-			if model.Cost != nil && (!validNumber(model.Cost.Input) || !validNumber(model.Cost.Output) || !validNumber(model.Cost.CacheRead) || !validNumber(model.Cost.CacheWrite)) {
+			if model.Cost != nil && (!validOptionalNumber(model.Cost.Input) || !validOptionalNumber(model.Cost.Output) || !validOptionalNumber(model.Cost.CacheRead) || !validOptionalNumber(model.Cost.CacheWrite)) {
 				return fmt.Errorf("model %q/%q has invalid cost", providerID, modelID)
+			}
+			if model.PricingQuality != "" && model.PricingQuality != PricingUnknown && model.PricingQuality != PricingBaseTextEstimate {
+				return fmt.Errorf("model %q/%q has invalid pricing quality %q", providerID, modelID, model.PricingQuality)
+			}
+			if model.PricingQuality == PricingUnknown && model.Cost != nil || model.PricingQuality == PricingBaseTextEstimate && (model.Cost == nil || model.Cost.Input == nil || model.Cost.Output == nil) {
+				return fmt.Errorf("model %q/%q has inconsistent pricing quality", providerID, modelID)
 			}
 			if model.Limit != nil && (model.Limit.Context < 0 || model.Limit.Input < 0 || model.Limit.Output < 0) {
 				return fmt.Errorf("model %q/%q has invalid limit", providerID, modelID)
@@ -184,12 +197,14 @@ func validateCatalog(providers map[string]*ModelsDevProvider, enforceSizeFloor b
 
 func validModelKind(kind ModelKind) bool {
 	switch kind {
-	case KindLanguage, KindEmbedding, KindImage, KindAudio, KindVideo, KindSpeech, KindTranscription, KindReranking:
+	case KindLanguage, KindEmbedding, KindImage, KindAudio, KindVideo, KindSpeech, KindTranscription, KindReranking, KindRealtime, KindDecision, KindExtraction:
 		return true
 	default:
 		return false
 	}
 }
+
+func validOptionalNumber(value *float64) bool { return value == nil || validNumber(*value) }
 
 func validModality(modality string) bool {
 	switch modality {
@@ -225,12 +240,12 @@ func fetchCatalog(ctx context.Context, client *http.Client, url, etag string) (m
 	if resp.StatusCode != http.StatusOK {
 		return nil, "", false, fmt.Errorf("catalog returned status %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxCatalogResponseSize+1))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxCatalogResponseSize+1))
 	if err != nil {
 		return nil, "", false, fmt.Errorf("read catalog: %w", err)
 	}
-	if len(body) > maxCatalogResponseSize {
-		return nil, "", false, fmt.Errorf("catalog exceeds %d bytes", maxCatalogResponseSize)
+	if len(body) > MaxCatalogResponseSize {
+		return nil, "", false, fmt.Errorf("catalog exceeds %d bytes", MaxCatalogResponseSize)
 	}
 	providers, err := decodeCatalog(body, true)
 	if err != nil {
@@ -352,6 +367,7 @@ func GetModelInfo(providerID, modelID string) (*ModelInfo, bool) {
 	if !ok {
 		return nil, false
 	}
+	_, model.UnsupportedReason = executionEndpoint(provider.ID, provider.API, model)
 	return &model, true
 }
 

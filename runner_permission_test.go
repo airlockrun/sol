@@ -67,6 +67,70 @@ func TestResolveSuspensionRejectsNilWithoutEffects(t *testing.T) {
 	}
 }
 
+func TestUnavailableToolDoesNotEnterSuspensionCheckpoint(t *testing.T) {
+	var effects []string
+	gateAsked := false
+	build := func(name string) tool.Tool {
+		return tool.New(name).Execute(func(_ context.Context, _ json.RawMessage, opts tool.CallOptions) (tool.Result, error) {
+			if name == "gate" && !gateAsked {
+				gateAsked = true
+				return tool.Result{}, &bus.ErrPermissionNeeded{Permission: "gate", ToolCallID: opts.ToolCallID}
+			}
+			effects = append(effects, name)
+			return tool.Result{Output: name + " receipt"}, nil
+		}).Build()
+	}
+	tools := tool.Set{"before": build("before"), "gate": build("gate"), "tail": build("tail")}
+	model := newMockModel(t, testutil.MockConfig{ID: "checkpoint", Default: &testutil.MockResponse{ToolCalls: []stream.ToolCall{
+		{ID: "before", Name: "before", Input: json.RawMessage(`{}`)},
+		{ID: "gate", Name: "gate", Input: json.RawMessage(`{}`)},
+		{ID: "unknown", Name: "unavailable", Input: json.RawMessage(`{}`)},
+		{ID: "tail", Name: "tail", Input: json.RawMessage(`{}`)},
+	}}})
+	store := &testStore{}
+	var preparations int
+	runner := NewRunner(RunnerOptions{Agent: testAgent(tools), Model: model, SessionStore: store, Quiet: true, ToolCallExecutionMode: stream.ToolCallExecutionSync,
+		PrepareModelMessages: func(_ context.Context, messages []goai.Message) ([]goai.Message, error) {
+			preparations++
+			return modelExample(messages, 0), nil
+		},
+	})
+	result, err := runner.Run(t.Context(), "work")
+	if err != nil || result.Status != RunSuspended || result.SuspensionContext == nil {
+		t.Fatalf("result=%+v error=%v", result, err)
+	}
+	if ids := toolCallIDs(result.SuspensionContext.PendingToolCalls); !reflect.DeepEqual(ids, []string{"gate", "tail"}) {
+		t.Fatalf("pending calls=%v", ids)
+	}
+	if !reflect.DeepEqual(effects, []string{"before"}) {
+		t.Fatalf("effects before approval=%v", effects)
+	}
+	resolved, err := runner.ResolvePermissionSuspension(t.Context(), result.SuspensionContext, true)
+	if err != nil || resolved.SuspensionContext != nil || !reflect.DeepEqual(effects, []string{"before", "gate", "tail"}) {
+		t.Fatalf("resolution=%+v error=%v effects=%v", resolved, err, effects)
+	}
+	var unknownResults int
+	for _, msg := range session.MessagesToGoAI(store.messages) {
+		for _, part := range msg.Content.Parts {
+			if p, ok := part.(message.ToolResultPart); ok && p.ToolCallID == "unknown" && message.ToolOutcome(p.Output) == "error" {
+				unknownResults++
+			}
+		}
+	}
+	if unknownResults != 1 {
+		t.Fatalf("durable unavailable-call results=%d", unknownResults)
+	}
+	if err := model.Configure(testutil.MockConfig{ID: "checkpoint", Default: &testutil.MockResponse{Text: "done"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runner.Run(t.Context(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if preparations != 2 || !reflect.DeepEqual(effects, []string{"before", "gate", "tail"}) {
+		t.Fatalf("preparations=%d effects=%v", preparations, effects)
+	}
+}
+
 func TestResolveStoppedSuspensionNeverReplays(t *testing.T) {
 	for _, decision := range []string{"approved until a finite deadline", "denied", "expired", "revoked"} {
 		t.Run(decision, func(t *testing.T) {
