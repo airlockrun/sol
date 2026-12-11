@@ -17,9 +17,9 @@ func TestKimiActiveSearchTierReleaseGate(t *testing.T) {
 	if moonshot == nil || len(moonshot.Models) == 0 {
 		t.Fatal("release requires an active Moonshot model catalog")
 	}
-	selected := pickSearchModel("moonshotai", []string{"k2"})
+	selected := pickKimiSearchModel(moonshot)
 	if selected == "" {
-		t.Fatal("release requires an eligible active Kimi K2 search-tier model; the kimi-k2.6 fallback does not establish availability or native-search compatibility")
+		t.Fatal("release requires an eligible active Kimi K3.1 official-tool search model")
 	}
 	if got := DefaultModel("kimi"); got != selected {
 		t.Fatalf("Kimi default = %q, want active tier selection %q", got, selected)

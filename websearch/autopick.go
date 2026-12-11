@@ -19,6 +19,25 @@ var datedSnapshot = regexp.MustCompile(`-\d{4}-\d{2}-\d{2}$`)
 // general web-search synthesizers (e.g. kimi-k2.7-code).
 var searchExcludeTokens = []string{"code"}
 
+func supportedKimiSearchModel(id string) bool {
+	return id == "kimi-k3.1-pro" || id == "kimi-k3.1-pro-highspeed"
+}
+
+// pickKimiSearchModel restricts selection to the documented Formula search models.
+// Prefer the standard-speed model; no unsupported or deprecated fallback exists.
+func pickKimiSearchModel(p *provider.ModelsDevProvider) string {
+	if p == nil {
+		return ""
+	}
+	for _, id := range []string{"kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"} {
+		m, ok := p.Models[id]
+		if ok && m.Status != "deprecated" && (m.Kind == "" || m.Kind == provider.KindLanguage) && m.ToolCall {
+			return id
+		}
+	}
+	return ""
+}
+
 // pickSearchModel chooses a default web-search model for a catalog provider
 // id from the live catalog, so a deprecated or renamed model never requires a
 // code change. It keeps non-deprecated language models that support tool calling
