@@ -1,5 +1,46 @@
 # Release notes
 
+## v0.1.26
+
+### Model media and message identity
+
+`provider.PrepareMediaMessages` projects media for the selected model within
+explicit byte/count limits without changing canonical history. Newer supported
+media takes priority; omitted media retains a truthful text item in its original
+role or tool result. Read-image admission validates decoded image bounds.
+Runner and session messages retain their assigned identities across preparation
+and persistence.
+
+### Kimi official-tool search
+
+Kimi search selects supported active `kimi-k3.1-pro`, otherwise eligible
+`kimi-k3.1-pro-highspeed`, and fails explicitly if neither is eligible. The
+strict tagged active-tier release gate is mandatory. Official search uses
+`moonshot/web-search:latest` declarations and Formula fibers with bounded chat
+continuations, deadlines and call budgets, without automatic retries.
+
+`websearch.NewKimiModelClient(model, officialTools)` accepts an explicit required
+Formula dependency for wrapped models. Every chat continuation uses the supplied
+model; applications must preserve their authority, cancellation and accounting
+around Formula operations as well. Native standalone models support
+`websearch.NewModelClient("kimi", model)` with their configured root and client.
+See `websearch/kimi.md` for limits and integration details.
+
+Search synthesis and structured provider sources are distinct results. Opaque
+tool output and URLs in generated prose do not establish verified citations;
+a successful search can return synthesis with no structured sources.
+
+### Catalog and dependencies
+
+The embedded catalog is canonical generated data from
+`https://models.airlock.run/models.json`, including rich provenance, lifecycle,
+capability and pricing metadata within the 64 MiB bound. Execution support and
+configured credential destinations remain independent of model metadata.
+Unknown prices remain unknown rather than zero.
+
+Build with Go 1.26.12 or later. The module requires published GoAI v0.3.5 and
+patched x/net v0.64.0 with its required dependency minimums.
+
 ## v0.1.25
 
 ### Rich catalog and model execution

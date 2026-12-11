@@ -4,11 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
-	_ "image/gif"
+	"image/gif"
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
@@ -23,10 +24,11 @@ import (
 )
 
 const (
-	defaultReadLimit  = 2000
-	maxLineLength     = 2000
-	maxReadBytes      = 50 * 1024       // 50KB
-	maxReadImageBytes = 5 * 1024 * 1024 // 5 MiB of image file bytes
+	defaultReadLimit   = 2000
+	maxLineLength      = 2000
+	maxReadBytes       = 50 * 1024       // 50KB
+	maxReadImageBytes  = 5 * 1024 * 1024 // 5 MiB of image file bytes
+	maxReadImagePixels = 16 * 1024 * 1024
 )
 
 var errReadNonRegular = errors.New("cannot read non-regular file")
@@ -53,6 +55,7 @@ Usage:
 - Results are returned using cat -n format, with line numbers starting at 1
 - PNG, JPEG, GIF, and WebP image files are returned as native image attachments for visual inspection, not OCR text. Formats are identified from file content, not the extension.
 - Images are read whole, with a maximum file size of 5 MiB (5242880 bytes). Omit offset and limit for images; supplying either is an error. Resize an oversized image before reading it.
+- Decoded images are limited to 16777216 pixels, including the total frame pixels of animated GIFs. Corrupt or oversized images return tool errors; bytes are never resized or normalized.
 - You have the capability to call multiple tools in a single response. It is always better to speculatively read multiple files as a batch that are potentially useful.
 `).
 		SchemaFromStruct(ReadInput{}).
@@ -285,8 +288,7 @@ func readImage(ctx context.Context, file *os.File, reader io.Reader, filePath, m
 	if err := ctx.Err(); err != nil {
 		return tool.Result{}, err
 	}
-	// DecodeConfig validates the format header and dimensions without allocating
-	// a decompressed pixel buffer. The original encoded bytes reach the model.
+	// Admission precedes pixel allocation. Original encoded bytes reach the model.
 	config, format, err := image.DecodeConfig(bytes.NewReader(content))
 	if err != nil {
 		return tool.Result{}, fmt.Errorf("invalid %s image: %w", mimeType, err)
@@ -295,12 +297,97 @@ func readImage(ctx context.Context, file *os.File, reader io.Reader, filePath, m
 	if formats[format] != mimeType || config.Width <= 0 || config.Height <= 0 {
 		return tool.Result{}, errors.New("invalid image format or dimensions")
 	}
+	if config.Width > maxReadImagePixels/config.Height {
+		return tool.Result{}, errors.New("image exceeds the decoded limit of 16777216 pixels; provide a smaller image")
+	}
+	if format == "gif" {
+		if err := validateGIFPixelBudget(content); err != nil {
+			return tool.Result{}, err
+		}
+		if _, err := gif.DecodeAll(bytes.NewReader(content)); err != nil {
+			return tool.Result{}, fmt.Errorf("invalid GIF image: %w", err)
+		}
+	} else if _, _, err := image.Decode(bytes.NewReader(content)); err != nil {
+		return tool.Result{}, fmt.Errorf("invalid %s image: %w", mimeType, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return tool.Result{}, err
+	}
 	return tool.Result{
 		Output:      fmt.Sprintf("Image attached: %s (%s, %dx%d, %d bytes).", filePath, mimeType, config.Width, config.Height, len(content)),
 		Title:       filepath.Base(filePath),
 		Attachments: []tool.Attachment{{Data: base64.StdEncoding.EncodeToString(content), MimeType: mimeType, Filename: filepath.Base(filePath)}},
 		Metadata:    map[string]any{"bytes": len(content), "mimeType": mimeType, "width": config.Width, "height": config.Height},
 	}, nil
+}
+
+// GIF's complete decoder retains all frames. Inspect descriptors before decoding
+// to bound total pixels and palette/frame overhead, including local palettes.
+func validateGIFPixelBudget(data []byte) error {
+	invalid := errors.New("invalid GIF image framing")
+	if len(data) < 13 {
+		return invalid
+	}
+	pos := 13
+	palette := func(flags byte) int {
+		if flags&0x80 == 0 {
+			return 0
+		}
+		return 3 * (1 << ((flags & 7) + 1))
+	}
+	pos += palette(data[10])
+	pixels, frames := 0, 0
+	skipBlocks := func() bool {
+		for pos < len(data) {
+			n := int(data[pos])
+			pos++
+			if n == 0 {
+				return true
+			}
+			if n > len(data)-pos {
+				return false
+			}
+			pos += n
+		}
+		return false
+	}
+	for pos < len(data) {
+		switch data[pos] {
+		case 0x3b:
+			if frames == 0 {
+				return invalid
+			}
+			return nil
+		case 0x21:
+			pos += 2
+			if !skipBlocks() {
+				return invalid
+			}
+		case 0x2c:
+			if len(data)-pos < 10 {
+				return invalid
+			}
+			w, h := int(binary.LittleEndian.Uint16(data[pos+5:])), int(binary.LittleEndian.Uint16(data[pos+7:]))
+			if w == 0 || h == 0 || w > (maxReadImagePixels-pixels)/h {
+				return errors.New("GIF exceeds the total decoded limit of 16777216 pixels")
+			}
+			pixels += w * h
+			frames++
+			// One full palette has 256 entries. Bound tiny-frame overhead as
+			// well as image pixels before DecodeAll allocates frame objects.
+			if frames > maxReadImagePixels/256 {
+				return errors.New("GIF exceeds the decoded frame overhead limit")
+			}
+			pos += 10 + palette(data[pos+9])
+			pos++ // LZW minimum code size
+			if !skipBlocks() {
+				return invalid
+			}
+		default:
+			return invalid
+		}
+	}
+	return invalid
 }
 
 // isBinaryByExtension checks if a file is binary based on its extension.

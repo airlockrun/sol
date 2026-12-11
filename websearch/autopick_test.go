@@ -58,15 +58,29 @@ func TestPickSearchModel_Live(t *testing.T) {
 	}
 }
 
-func TestDefaultModelKimiDeprecatedTierFallback(t *testing.T) {
-	info, ok := provider.GetModelInfo("moonshotai", "kimi-k2.6")
-	if !ok || info.Status != "deprecated" {
-		t.Fatal("catalog must declare the accepted kimi-k2.6 deprecation")
+func TestPickKimiSearchModel(t *testing.T) {
+	active := provider.ModelInfo{ID: "kimi-k3.1-pro", ToolCall: true}
+	for _, tc := range []struct {
+		name   string
+		models map[string]provider.ModelInfo
+		want   string
+	}{
+		{"absent", nil, ""},
+		{"standard", map[string]provider.ModelInfo{"kimi-k3.1-pro": active}, "kimi-k3.1-pro"},
+		{"highspeed", map[string]provider.ModelInfo{"kimi-k3.1-pro-highspeed": {ID: "kimi-k3.1-pro-highspeed", ToolCall: true}}, "kimi-k3.1-pro-highspeed"},
+		{"prefer standard", map[string]provider.ModelInfo{"kimi-k3.1-pro": active, "kimi-k3.1-pro-highspeed": {ID: "kimi-k3.1-pro-highspeed", ToolCall: true}}, "kimi-k3.1-pro"},
+		{"deprecated", map[string]provider.ModelInfo{"kimi-k3.1-pro": {ID: "kimi-k3.1-pro", ToolCall: true, Status: "deprecated"}}, ""},
+		{"no tools", map[string]provider.ModelInfo{"kimi-k3.1-pro": {ID: "kimi-k3.1-pro"}}, ""},
+		{"wrong kind", map[string]provider.ModelInfo{"kimi-k3.1-pro": {ID: "kimi-k3.1-pro", ToolCall: true, Kind: provider.KindImage}}, ""},
+		{"unsupported tiers", map[string]provider.ModelInfo{"kimi-k2.6": {ID: "kimi-k2.6", ToolCall: true}, "kimi-k3": {ID: "kimi-k3", ToolCall: true}, "kimi-k3.2-pro": {ID: "kimi-k3.2-pro", ToolCall: true}}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := pickKimiSearchModel(&provider.ModelsDevProvider{Models: tc.models}); got != tc.want {
+				t.Fatalf("selected %q, want %q", got, tc.want)
+			}
+		})
 	}
-	if got := pickSearchModel("moonshotai", []string{"k2"}); got != "" {
-		t.Fatalf("eligible K2 search model = %q, want none in the accepted catalog", got)
-	}
-	if got := DefaultModel("kimi"); got != "kimi-k2.6" {
-		t.Fatalf("Kimi fallback = %q, want kimi-k2.6", got)
+	if got := pickKimiSearchModel(nil); got != "" {
+		t.Fatalf("missing provider selected %q", got)
 	}
 }

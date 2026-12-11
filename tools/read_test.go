@@ -407,6 +407,64 @@ func TestReadTool_NativeImagesThroughExecutor(t *testing.T) {
 	}
 }
 
+func TestReadToolRejectsCorruptPixelsBeforeReturningBytes(t *testing.T) {
+	for _, format := range []string{"png", "jpeg", "gif", "webp"} {
+		t.Run(format, func(t *testing.T) {
+			data := readTestImage(t, format)
+			// Keep enough of the header for DecodeConfig, but lose image data.
+			for n := len(data) - 1; n > 0; n-- {
+				if _, _, err := image.DecodeConfig(bytes.NewReader(data[:n])); err != nil {
+					continue
+				}
+				if _, _, err := image.Decode(bytes.NewReader(data[:n])); err == nil {
+					continue
+				}
+				path := filepath.Join(t.TempDir(), "image.bin")
+				if err := os.WriteFile(path, data[:n], 0600); err != nil {
+					t.Fatal(err)
+				}
+				input, _ := json.Marshal(ReadInput{FilePath: path})
+				response, err := tool.NewLocalExecutor(tool.Set{"read": Read()}, nil).Execute(t.Context(), tool.Request{ToolName: "read", Input: input})
+				if err != nil || !response.IsError || len(response.Attachments) != 0 {
+					t.Fatalf("corrupt image accepted: %+v %v", response, err)
+				}
+				return
+			}
+			t.Fatal("no header-only corruption fixture found")
+		})
+	}
+}
+
+func TestReadToolRejectsGIFPixelBombBeforeDecode(t *testing.T) {
+	data := readTestImage(t, "gif")
+	// Logical screen dimensions alone must be rejected before pixel allocation.
+	data[6], data[7], data[8], data[9] = 0xff, 0xff, 0xff, 0xff
+	path := filepath.Join(t.TempDir(), "bomb.gif")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	input, _ := json.Marshal(ReadInput{FilePath: path})
+	response, err := tool.NewLocalExecutor(tool.Set{"read": Read()}, nil).Execute(t.Context(), tool.Request{ToolName: "read", Input: input})
+	if err != nil || !response.IsError || !strings.Contains(response.Output, "pixels") || len(response.Attachments) != 0 {
+		t.Fatalf("pixel bomb accepted: %+v %v", response, err)
+	}
+}
+
+func TestGIFTotalFramePixelAdmission(t *testing.T) {
+	data := readTestImage(t, "gif")
+	start := bytes.IndexByte(data, 0x2c)
+	if start < 0 {
+		t.Fatal("GIF fixture has no frame")
+	}
+	frame := append([]byte(nil), data[start:len(data)-1]...)
+	frame[5], frame[6], frame[7], frame[8] = 0, 16, 0, 16 // 4096x4096 pixels
+	data = append(append(append([]byte(nil), data[:start]...), frame...), frame...)
+	data = append(data, 0x3b)
+	if err := validateGIFPixelBudget(data); err == nil || !strings.Contains(err.Error(), "total decoded") {
+		t.Fatalf("unbounded multi-frame decode: %v", err)
+	}
+}
+
 func TestReadTool_ImageRejectsPaginationAndMalformedHeaders(t *testing.T) {
 	for _, tc := range []struct {
 		name, parameters, wantError string

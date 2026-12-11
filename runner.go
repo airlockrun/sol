@@ -399,6 +399,7 @@ func (r *Runner) Run(ctx context.Context, prompt string) (*RunResult, error) {
 			r.messages = append(r.messages, userMsg)
 			// Track user message in session and persist to store.
 			sessionUserMsg := session.FromGoAIMessage(userMsg)
+			sessionUserMsg.ID = rand.Text()
 			r.session.AddMessage(sessionUserMsg)
 			if err := r.store.Append(ctx, []session.Message{sessionUserMsg}); err != nil {
 				return nil, fmt.Errorf("store append user message: %w", err)
@@ -900,6 +901,7 @@ func (r *Runner) Continue(ctx context.Context, prompt string) (*RunResult, error
 	if prompt != "" {
 		userMsg := goai.NewUserMessage(prompt)
 		sm := session.FromGoAIMessage(userMsg)
+		sm.ID = rand.Text()
 		if r.store != nil {
 			if err := r.store.Append(ctx, []session.Message{sm}); err != nil {
 				r.canContinue = false
@@ -1612,6 +1614,9 @@ func (r *Runner) appendMessages(ctx context.Context, completed bool, parts []goa
 	// Track in session history (for compaction) and persist via store.
 	if len(goaiMsgs) > 0 {
 		sessionMsgs := session.FromGoAIMessages(goaiMsgs)
+		for i := range sessionMsgs {
+			sessionMsgs[i].ID = rand.Text()
+		}
 
 		// Attach this step's LLM usage to the assistant session message so
 		// per-message token counts can be persisted (runs/cleared totals rely

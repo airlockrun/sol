@@ -1,16 +1,16 @@
 module github.com/airlockrun/sol
 
-go 1.26.11
+go 1.26.12
 
 require github.com/airlockrun/goai v0.3.5
 
-require golang.org/x/net v0.62.0
+require golang.org/x/net v0.64.0
 
 require github.com/coder/websocket v1.8.14
 
-require golang.org/x/sys v0.49.0
+require golang.org/x/sys v0.50.0
 
-require golang.org/x/term v0.47.0
+require golang.org/x/term v0.48.0
 
 require golang.org/x/image v0.45.0
 

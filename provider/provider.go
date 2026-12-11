@@ -4,12 +4,9 @@
 package provider
 
 import (
-	"encoding/json"
-	"fmt"
 	"net/http"
 	"strings"
 
-	"github.com/airlockrun/goai/message"
 	"github.com/airlockrun/goai/model"
 	"github.com/airlockrun/goai/provider"
 	"github.com/airlockrun/goai/provider/anthropic"
@@ -40,7 +37,6 @@ import (
 	"github.com/airlockrun/goai/provider/togetherai"
 	"github.com/airlockrun/goai/provider/xai"
 	"github.com/airlockrun/goai/stream"
-	"github.com/airlockrun/goai/tool"
 )
 
 // ParseModel parses a "provider/model" string into provider and model IDs.
@@ -193,46 +189,7 @@ var providerFactories = map[string]providerFactory{
 		return xai.New(xai.Options{APIKey: o.APIKey, BaseURL: o.BaseURL, HTTPClient: o.HTTPClient})
 	},
 	"moonshotai": func(o Options) provider.Provider {
-		baseURL := o.BaseURL
-		if baseURL == "" {
-			baseURL = "https://api.moonshot.ai/v1"
-		}
-		return newOpenAICompatProvider("moonshotai", baseURL, o.APIKey, nil, openaicompat.Options{
-			HTTPClient:                o.HTTPClient,
-			SupportsStructuredOutputs: true,
-			MessageConverter: func(_ string, messages []message.Message) ([]any, error) {
-				converted, err := openaicompat.ConvertMessages(messages)
-				if err != nil {
-					return nil, err
-				}
-				index := 0
-				for _, msg := range messages {
-					if msg.Role != message.RoleAssistant {
-						continue
-					}
-					for index < len(converted) && converted[index].(map[string]any)["role"] != "assistant" {
-						index++
-					}
-					var reasoning strings.Builder
-					for _, part := range msg.Content.Parts {
-						if p, ok := part.(message.ReasoningPart); ok {
-							reasoning.WriteString(p.Text)
-						}
-					}
-					if reasoning.Len() > 0 {
-						converted[index].(map[string]any)["reasoning_content"] = reasoning.String()
-					}
-					index++
-				}
-				return converted, nil
-			},
-			ProviderToolConverter: func(t tool.Tool) (json.RawMessage, error) {
-				if t.ProviderID != "moonshotai.web_search" || t.Name != "$web_search" || len(t.Args) != 0 {
-					return nil, fmt.Errorf("moonshotai: unsupported builtin tool %q", t.ProviderID)
-				}
-				return json.RawMessage(`{"type":"builtin_function","function":{"name":"$web_search"}}`), nil
-			},
-		})
+		return newKimiProvider(o)
 	},
 	"huggingface": func(o Options) provider.Provider {
 		return huggingface.New(huggingface.Options{APIKey: o.APIKey, BaseURL: o.BaseURL})

@@ -8,12 +8,34 @@ import (
 	"strings"
 
 	"github.com/airlockrun/goai/stream"
+	"github.com/airlockrun/goai/tool"
 	"github.com/airlockrun/sol/internal/generation"
+	"github.com/airlockrun/sol/provider"
 )
 
 type modelClient struct {
-	backend string
-	model   stream.Model
+	backend   string
+	model     stream.Model
+	kimiTools KimiOfficialTools
+}
+
+// KimiOfficialTools executes Moonshot's official search through the caller's
+// authority boundary. Implementations retain admission, cancellation and accounting.
+type KimiOfficialTools interface {
+	Tools(context.Context) (tool.Set, error)
+	Execute(context.Context, string, string) (string, error)
+}
+
+// NewKimiModelClient keeps every chat turn on model and uses the explicitly
+// supplied official-tool dependency. Model wrappers need not expose credentials
+// or unwrap their admitted/accounted model to execute Formula operations.
+func NewKimiModelClient(model stream.Model, official KimiOfficialTools) Client {
+	if official == nil || (reflect.ValueOf(official).Kind() == reflect.Pointer && reflect.ValueOf(official).IsNil()) {
+		panic("websearch: Kimi official tools are required")
+	}
+	c := NewModelClient("kimi", model).(*modelClient)
+	c.kimiTools = official
+	return c
 }
 
 // IsModelBackend reports whether search uses a provider's hosted model tool.
@@ -27,6 +49,7 @@ func IsModelBackend(backend string) bool {
 
 // DefaultModel selects the backend's small search model from the active catalog.
 // Direct search backends have no model and return an empty string.
+// Kimi also returns empty when no supported active official-tool model exists.
 func DefaultModel(backend string) string {
 	var id, fallback string
 	var tokens []string
@@ -38,7 +61,11 @@ func DefaultModel(backend string) string {
 	case "grok":
 		id, fallback, tokens = "xai", defaultGrokModel, []string{"fast", "mini", "non-reasoning"}
 	case "kimi":
-		id, fallback, tokens = "moonshotai", defaultKimiModel, []string{"k2"}
+		catalog, err := provider.AllProviders()
+		if err != nil {
+			return ""
+		}
+		return pickKimiSearchModel(catalog["moonshotai"])
 	default:
 		return ""
 	}

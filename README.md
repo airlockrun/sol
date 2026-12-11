@@ -61,9 +61,14 @@ constructed `stream.Model` through `websearch.NewModelClient(backend, model)`.
 `websearch.DefaultModel(backend)` selects the search model; authentication,
 endpoint overrides and HTTP transport belong to the caller's normal provider
 construction. Search uses the same per-attempt wall/inactivity deadlines and
-cooperative producer joining as runner and compaction generation. Kimi uses its
-native `builtin_function` search declaration and echoes builtin results through
-the bounded continuation loop.
+cooperative producer joining as runner and compaction generation. Kimi selects
+an active supported K3.1 model and executes Moonshot's Formula official-tool
+flow using the native model's credentials and transport. No eligible model means
+an empty default, not an unsupported fallback. See [Kimi search](websearch/kimi.md)
+for protocol, limits, citation evidence and billing boundaries.
+Admitted/accounted model wrappers use `websearch.NewKimiModelClient(model,
+officialTools)` so Formula operations retain the caller's authority and accounting
+without unwrapping its model or exposing credentials.
 
 `websearch.NewClient(websearch.Options{Provider: backend, APIKey: key})` calls
 Brave, Perplexity or DeepSeek directly. Options also accepts `BaseURL` and

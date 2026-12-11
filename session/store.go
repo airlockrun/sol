@@ -19,8 +19,9 @@ type SessionStore interface {
 	// Compact atomically records a compaction: the summary messages become
 	// the head of the new context window, and the store advances its
 	// checkpoint so that subsequent Load calls return only `summary` + any
-	// later Appends. Pre-checkpoint messages are not deleted — the store
-	// decides how to keep them available for UI / audit.
+	// later Appends. The host owns retention of superseded media and structural
+	// records. Message IDs identify retained messages across checkpoint copies;
+	// they are transcript correlation, never execution or access authority.
 	// tokensFreed is the delta between pre- and post-compaction input tokens,
 	// recorded so the UI can show how much context was freed.
 	Compact(ctx context.Context, summary []Message, tokensFreed int) error

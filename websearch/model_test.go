@@ -2,12 +2,9 @@ package websearch
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -44,7 +41,11 @@ func TestNormalModelSearchTransport(t *testing.T) {
 				}
 				return &http.Response{StatusCode: 401, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"message":"bad key","type":"authentication_error"}}`))}, nil
 			})}
-			model := provider.CreateModel(tc.provider, "test-model", provider.Options{APIKey: "key", BaseURL: "https://search.invalid/custom", HTTPClient: client})
+			id := "test-model"
+			if tc.backend == "kimi" {
+				id = "kimi-k3.1-pro"
+			}
+			model := provider.CreateModel(tc.provider, id, provider.Options{APIKey: "key", BaseURL: "https://search.invalid/custom", HTTPClient: client})
 			_, err := NewModelClient(tc.backend, model).Search(t.Context(), Request{Query: "q"})
 			if err == nil || calls != 1 {
 				t.Fatalf("calls=%d error=%v", calls, err)
@@ -150,56 +151,5 @@ func TestModelSearchDeadlinesJoinProducer(t *testing.T) {
 				}
 			})
 		})
-	}
-}
-
-func TestKimiNativeSearchProtocol(t *testing.T) {
-	var requests int
-	const args = `{"search_results":[{"title":"source","url":"https://example.com","content":"detail"}]}`
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
-		if r.URL.Path != "/v1/chat/completions" || r.Header.Get("Authorization") != "Bearer key" {
-			t.Error("wrong endpoint/auth")
-		}
-		var body struct {
-			Model    string            `json:"model"`
-			Tools    []json.RawMessage `json:"tools"`
-			Messages []struct {
-				Role       string `json:"role"`
-				Content    string `json:"content"`
-				ToolCallID string `json:"tool_call_id"`
-				Reasoning  string `json:"reasoning_content"`
-			} `json:"messages"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Error(err)
-		}
-		if body.Model != "kimi-test" || len(body.Tools) != 1 || string(body.Tools[0]) != `{"type":"builtin_function","function":{"name":"$web_search"}}` {
-			t.Errorf("native declaration: %+v", body)
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		if requests == 1 {
-			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"search plan\"}}]}\n\n")
-			chunk := map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"tool_calls": []any{map[string]any{"index": 0, "id": "search-1", "type": "function", "function": map[string]any{"name": "$web_search", "arguments": args}}}}, "finish_reason": "tool_calls"}}}
-			data, _ := json.Marshal(chunk)
-			fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", data)
-		} else {
-			if len(body.Messages) > 1 && body.Messages[1].Reasoning != "search plan" {
-				t.Error("reasoning was not preserved")
-			}
-			if len(body.Messages) != 3 || body.Messages[2].Role != "tool" || body.Messages[2].ToolCallID != "search-1" || body.Messages[2].Content != args {
-				t.Errorf("builtin continuation: %+v", body.Messages)
-			}
-			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
-		}
-	}))
-	defer srv.Close()
-	model := provider.CreateModel("moonshotai", "kimi-test", provider.Options{APIKey: "key", BaseURL: srv.URL + "/v1", HTTPClient: srv.Client()})
-	resp, err := NewModelClient("kimi", model).Search(t.Context(), Request{Query: "q"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if requests != 2 || resp.Synthesis != "answer" || len(resp.Results) != 1 || resp.Results[0].Snippet != "detail" {
-		t.Fatalf("requests=%d response=%+v", requests, resp)
 	}
 }
