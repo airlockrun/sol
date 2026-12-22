@@ -11,7 +11,7 @@ import (
 	"github.com/coder/websocket"
 )
 
-func TestRequireCommandResultsRejectsMissingCapabilityBeforeExecution(t *testing.T) {
+func TestTransportRejectsMissingCapabilitiesBeforeExecution(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
@@ -32,7 +32,7 @@ func TestRequireCommandResultsRejectsMissingCapabilityBeforeExecution(t *testing
 				t.Errorf("executed %s before capability validation", msg.Type)
 				return
 			}
-			data, _ = json.Marshal(message{Type: "tools", ID: msg.ID})
+			data, _ = json.Marshal(message{Type: "tools", ID: msg.ID, Capabilities: []string{"git-snapshot.v1"}})
 			if err := conn.Write(context.Background(), websocket.MessageText, data); err != nil {
 				return
 			}
@@ -47,5 +47,9 @@ func TestRequireCommandResultsRejectsMissingCapabilityBeforeExecution(t *testing
 	err = transport.RequireCommandResults(t.Context())
 	if err == nil || !strings.Contains(err.Error(), "requires rebuild") || !strings.Contains(err.Error(), "no command was dispatched") {
 		t.Fatalf("capability error: %v", err)
+	}
+	err = transport.RequireGitSnapshot(t.Context())
+	if err == nil || !strings.Contains(err.Error(), GitSnapshotCapability) || !strings.Contains(err.Error(), "no source capture dispatched") {
+		t.Fatalf("snapshot capability error: %v", err)
 	}
 }

@@ -9,11 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/airlockrun/goai/tool"
 )
@@ -22,13 +24,18 @@ import (
 // the model tool catalogue. The embedding controller uses it to obtain immutable
 // source without running host Git against a transferred mutable directory.
 const GitSnapshotTool = "_executor_git_snapshot"
-const GitSnapshotCapability = "git-snapshot.v1"
+const GitSnapshotCapability = "git-snapshot.v2"
 
 type GitSnapshot struct {
-	ID     string `json:"id"`
-	Head   string `json:"head"`
-	SHA256 string `json:"sha256"`
-	Size   int64  `json:"size"`
+	Version      string            `json:"version"`
+	ID           string            `json:"id"`
+	Head         string            `json:"head"`
+	HeadRef      string            `json:"head_ref"`
+	IndexTree    string            `json:"index_tree"`
+	WorktreeTree string            `json:"worktree_tree"`
+	Refs         map[string]string `json:"refs"`
+	SHA256       string            `json:"sha256"`
+	Size         int64             `json:"size"`
 }
 
 type GitSnapshotExecutor struct {
@@ -54,16 +61,6 @@ func (e *GitSnapshotExecutor) Execute(ctx context.Context, request tool.Request)
 	data, err := json.Marshal(snapshot)
 	return tool.Response{Output: string(data)}, err
 }
-func (e *GitSnapshotExecutor) git(ctx context.Context, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = e.workspace
-	cmd.Env = snapshotGitEnv()
-	data, err := cmd.CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("snapshot git %s: %w: %s", args[0], err, data)
-	}
-	return strings.TrimSpace(string(data)), nil
-}
 
 // snapshotGitEnv keeps transport and global configuration while removing Git's
 // repository-local environment. Hooks export these coordinates for their own
@@ -87,53 +84,120 @@ func snapshotGitEnv() []string {
 	return env
 }
 
-func (e *GitSnapshotExecutor) capture(ctx context.Context) (GitSnapshot, error) {
-	if _, err := e.git(ctx, "add", "-A"); err != nil {
-		return GitSnapshot{}, err
-	}
-	status, err := e.git(ctx, "status", "--porcelain")
+// Walk each component from a pinned parent. Never create descendants of a
+// symlink or the workspace, including when a parent is replaced mid-walk.
+func (e *GitSnapshotExecutor) artifactRoot(create bool) (*os.Root, error) {
+	workspace, err := os.Stat(e.workspace)
 	if err != nil {
-		return GitSnapshot{}, err
+		return nil, err
 	}
-	if status != "" {
-		if _, err := e.git(ctx, "-c", "core.hooksPath=/dev/null", "commit", "-m", "Development workspace snapshot"); err != nil {
-			return GitSnapshot{}, err
+	path := filepath.Clean(e.artifacts)
+	volume := filepath.VolumeName(path) + string(filepath.Separator)
+	root, err := os.OpenRoot(volume)
+	if err != nil {
+		return nil, err
+	}
+	for name := range strings.SplitSeq(strings.TrimPrefix(path, volume), string(filepath.Separator)) {
+		info, err := root.Stat(".")
+		if err != nil || os.SameFile(info, workspace) || name == "" {
+			root.Close()
+			return nil, errors.New("invalid snapshot artifact directory")
 		}
+		entry, err := root.Lstat(name)
+		if create && errors.Is(err, os.ErrNotExist) {
+			if err := root.Mkdir(name, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+				root.Close()
+				return nil, err
+			}
+			entry, err = root.Lstat(name)
+		}
+		if err != nil || !entry.IsDir() || os.SameFile(entry, workspace) {
+			root.Close()
+			return nil, errors.New("snapshot artifacts require a directory outside the workspace without symlinks")
+		}
+		next, err := root.OpenRoot(name)
+		root.Close()
+		if err != nil {
+			return nil, err
+		}
+		info, err = next.Stat(".")
+		if err != nil || !os.SameFile(info, entry) {
+			next.Close()
+			return nil, errors.New("snapshot artifact directory changed")
+		}
+		root = next
 	}
-	head, err := e.git(ctx, "rev-parse", "HEAD")
+	return root, nil
+}
+
+func (e *GitSnapshotExecutor) capture(ctx context.Context) (GitSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return GitSnapshot{}, err
+	}
+	root, err := e.artifactRoot(true)
 	if err != nil {
 		return GitSnapshot{}, err
 	}
-	if err := os.MkdirAll(e.artifacts, 0700); err != nil {
-		return GitSnapshot{}, err
-	}
+	defer root.Close()
 	var nonce [32]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return GitSnapshot{}, err
 	}
 	id := hex.EncodeToString(nonce[:])
-	path := filepath.Join(e.artifacts, id)
-	keep := false
-	defer func() {
-		if !keep {
-			_ = os.Remove(path)
-		}
-	}()
-	if _, err := e.git(ctx, "bundle", "create", path, "HEAD", "--branches", "--tags"); err != nil {
+	name := ".capture-" + id
+	if err := root.Mkdir(name, 0700); err != nil {
 		return GitSnapshot{}, err
 	}
+	defer root.RemoveAll(name)
+	dir, err := root.Open(name)
+	if err != nil {
+		return GitSnapshot{}, err
+	}
+	defer dir.Close()
+	private := filepath.Join(e.artifacts, name)
+	if runtime.GOOS == "linux" {
+		// Git subprocesses must use the pinned directory, even if a parent
+		// of the configured artifact path is swapped during capture.
+		private = fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), dir.Fd())
+	}
+	path := filepath.Join(private, "snapshot.bundle")
+	result, err := captureGitBundle(ctx, e.workspace, private, path)
+	if err != nil {
+		return GitSnapshot{}, err
+	}
+	result.ID = id
+	result.SHA256, result.Size, err = snapshotDigest(path, io.Discard, math.MaxInt64)
+	if err != nil {
+		return GitSnapshot{}, err
+	}
+	if err := result.validate(); err != nil {
+		return GitSnapshot{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return GitSnapshot{}, err
+	}
+	if err := root.Rename(filepath.Join(name, "snapshot.bundle"), id); err != nil {
+		return GitSnapshot{}, err
+	}
+	return result, nil
+}
+
+func snapshotDigest(path string, dst io.Writer, limit int64) (string, int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return GitSnapshot{}, err
+		return "", 0, err
 	}
 	defer f.Close()
-	hash := sha256.New()
-	size, err := io.Copy(hash, f)
+	info, err := f.Stat()
 	if err != nil {
-		return GitSnapshot{}, err
+		return "", 0, err
 	}
-	keep = true
-	return GitSnapshot{ID: id, Head: head, SHA256: hex.EncodeToString(hash.Sum(nil)), Size: size}, nil
+	if !info.Mode().IsRegular() || info.Size() > limit {
+		return "", 0, errors.New("invalid snapshot artifact size or type")
+	}
+	hash := sha256.New()
+	size, err := io.Copy(io.MultiWriter(dst, hash), io.LimitReader(f, limit))
+	return hex.EncodeToString(hash.Sum(nil)), size, err
 }
 
 // ArtifactHandler serves immutable capture bytes. Its embedding host must
@@ -146,14 +210,25 @@ func (e *GitSnapshotExecutor) ArtifactHandler() http.Handler {
 			http.Error(w, "invalid snapshot", http.StatusBadRequest)
 			return
 		}
-		f, err := os.Open(filepath.Join(e.artifacts, id))
+		root, err := e.artifactRoot(false)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		defer root.Close()
+		entry, err := root.Lstat(id)
+		if err != nil || !entry.Mode().IsRegular() {
+			http.NotFound(w, r)
+			return
+		}
+		f, err := root.Open(id)
 		if err != nil {
 			http.NotFound(w, r)
 			return
 		}
 		defer f.Close()
 		info, err := f.Stat()
-		if err != nil || !info.Mode().IsRegular() {
+		if err != nil || !os.SameFile(entry, info) || !info.Mode().IsRegular() {
 			http.Error(w, "invalid snapshot", http.StatusInternalServerError)
 			return
 		}
@@ -170,13 +245,26 @@ func DecodeGitSnapshot(response tool.Response) (GitSnapshot, error) {
 	if err := json.Unmarshal([]byte(response.Output), &result); err != nil {
 		return result, err
 	}
-	id, err := hex.DecodeString(result.ID)
-	head, headErr := hex.DecodeString(result.Head)
-	digest, digestErr := hex.DecodeString(result.SHA256)
-	if err != nil || headErr != nil || digestErr != nil || len(id) != 32 || result.Size < 1 || (len(head) != 20 && len(head) != 32) || len(digest) != 32 {
-		return result, errors.New("invalid source snapshot descriptor")
+	return result, result.validate()
+}
+
+func (s GitSnapshot) validate() error {
+	valid := func(value string, length int) bool {
+		_, err := hex.DecodeString(value)
+		return err == nil && len(value) == length && strings.ToLower(value) == value
 	}
-	return result, nil
+	n := len(s.Head)
+	if s.Version != GitSnapshotCapability || !valid(s.ID, 64) || !valid(s.SHA256, 64) || s.Size < 1 ||
+		(n != 40 && n != 64) || !valid(s.Head, n) || !valid(s.IndexTree, n) || !valid(s.WorktreeTree, n) || s.Refs == nil ||
+		(s.HeadRef != "" && (!strings.HasPrefix(s.HeadRef, "refs/heads/") || s.Refs[s.HeadRef] != s.Head)) {
+		return errors.New("invalid source snapshot descriptor")
+	}
+	for ref, oid := range s.Refs {
+		if !utf8.ValidString(ref) || (!strings.HasPrefix(ref, "refs/heads/") && !strings.HasPrefix(ref, "refs/tags/")) || strings.ContainsAny(ref, "\x00\r\n \t") || !valid(oid, n) {
+			return fmt.Errorf("invalid source snapshot ref %q", ref)
+		}
+	}
+	return nil
 }
 
 func (t *WSTransport) RequireGitSnapshot(ctx context.Context) error {
@@ -189,5 +277,5 @@ func (t *WSTransport) RequireGitSnapshot(ctx context.Context) error {
 			return nil
 		}
 	}
-	return errors.New("developer toolserver requires rebuild: missing git-snapshot.v1 capability; no source capture dispatched")
+	return errors.New("toolserver requires rebuild: missing " + GitSnapshotCapability + " capability; no source capture dispatched")
 }

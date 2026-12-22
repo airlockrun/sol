@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -37,6 +38,9 @@ func main() {
 		fmt.Println(executor.SignedControllerCapability)
 		fmt.Println(executor.GitSnapshotCapability)
 		fmt.Println(executor.WorkspaceBootstrapCapability)
+		if runtime.GOOS == "linux" {
+			fmt.Println(executor.WorkspaceFileReadCapability)
+		}
 		return
 	}
 
@@ -121,6 +125,7 @@ func main() {
 			_ = json.NewEncoder(w).Encode(server.ControllerIdentity())
 		})))
 		mux.Handle("/controller/status", server.ControllerStatusHandler())
+		mux.Handle(executor.WorkspaceFileReadRoute, server.WorkspaceFileReadHandler(workDir))
 		mux.Handle("/snapshots/", protect(snapshots.ArtifactHandler()))
 		if controllerConfig.BootstrapSHA256 != "" {
 			mux.Handle("/bootstrap", server.WorkspaceBootstrapHandler())

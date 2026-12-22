@@ -1,5 +1,21 @@
 # Release notes
 
+## v0.1.27
+
+Require `git-snapshot.v2` on the controller connection before requesting a Git
+snapshot. The bundle preserves HEAD, branches, tags, staged changes and worktree
+contents separately. `RestoreGitSnapshot` verifies the bundle and its manifest
+before restoring to a new directory. Fence writers during capture and publication;
+see [ordered Git snapshots](executor/CONTROLLERS.md#ordered-git-snapshots).
+
+Controlled Linux toolservers advertise `workspace-file-read.v1` when the host
+registers `WorkspaceFileReadHandler`. `POST /workspace/file` accepts one absolute
+path beneath the workspace or `/tmp` and the active controller credential.
+`OpenWorkspaceFile` verifies the declared size and completion trailer at EOF.
+Reads require Linux `openat2` and procfs, reject symlinks, hard links and special
+files, and are limited to 1 GiB and ten minutes. Controller replacement cancels
+and joins active reads before admitting new work.
+
 ## v0.1.26
 
 ### Model media and message identity

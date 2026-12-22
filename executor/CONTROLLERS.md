@@ -82,6 +82,27 @@ This package's local protocol tests prove the foreground barrier and fail-closed
 admission behavior with a trusted fake. They do not prove an embedding host's
 durable policy, routing, capture or cleanup implementation.
 
+## Ordered Git snapshots
+
+Require `git-snapshot.v2` before dispatching `GitSnapshotTool` on the admitted
+controller connection. `DecodeGitSnapshot` returns a descriptor for the protected
+`GET /snapshots/{id}` artifact. The descriptor identifies the real commit (`head`),
+symbolic branch (`head_ref`, empty when detached), branch and tag OIDs (`refs`),
+independent `index_tree` and `worktree_tree` OIDs, `version`, `id`, `size` and
+`sha256`. The worktree includes tracked and nonignored untracked files, using raw
+bytes and Git modes. Capture requires a committed HEAD and a resolved,
+self-contained index without intent-to-add entries. Artifact storage must be
+outside the workspace with no symbolic links in its path.
+
+The self-contained bundle advertises HEAD, branches, tags, `refs/sol/index`,
+`refs/sol/worktree` and `refs/sol/manifest`. The manifest blob is the descriptor
+marshaled by Go with ID, size and digest zeroed. `RestoreGitSnapshot` verifies
+the artifact and manifest in a new private directory, installs the developer
+refs and HEAD, checks out the worktree and loads the staged tree into the index.
+The host supplies absolute paths to a sealed downloaded bundle and a nonexistent
+destination. Capture rechecks source state before publishing; the host must
+still fence writers throughout capture and durable publication.
+
 ## Immutable workspace bootstrap
 
 `workspace-bootstrap.v1` adds a separate initialization authority purpose.

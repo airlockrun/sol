@@ -112,6 +112,8 @@ type ControllerAuthority interface {
 }
 
 type controllerConnection struct {
+	ready  bool // protected by controllerSupervisor.mu
+	reads  sync.WaitGroup
 	ctx    context.Context
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -273,12 +275,21 @@ func (s *ToolServer) controlledHandler(w http.ResponseWriter, r *http.Request) {
 	// Closing done belongs exclusively to this handler, after all foreground
 	// callbacks return. HTTP cancellation or a failed upgrade cannot skip drain.
 	defer close(conn.done)
-	defer conn.cancel()
+	defer func() {
+		s.controller.mu.Lock()
+		conn.ready = false
+		conn.cancel()
+		s.controller.mu.Unlock()
+		conn.reads.Wait()
+	}()
 	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
 	if err != nil {
 		return
 	}
 	ws.SetReadLimit(maxWSMessageBytes)
+	s.controller.mu.Lock()
+	conn.ready = true
+	s.controller.mu.Unlock()
 	s.handleConnection(conn.ctx, conn.cancel, ws, conn)
 }
 
