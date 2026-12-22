@@ -43,6 +43,7 @@ type ToolServer struct {
 	attachmentRoot string
 	controller     *controllerSupervisor
 	bootstrap      *WorkspaceBootstrap
+	fileReads      bool
 }
 
 // NewToolServer creates a ToolServer with the given executor.
@@ -404,6 +405,9 @@ func (s *ToolServer) handleToolsRequest(ctx context.Context, sc *serverConn, msg
 	capabilities := []string{CommandResultsCapability, AttachmentMaterializationCapability, CallQuestionAnswersCapability}
 	if s.controller != nil {
 		capabilities = append(capabilities, ControllerDrainCapability)
+		if s.fileReads {
+			capabilities = append(capabilities, WorkspaceFileReadCapability)
+		}
 	}
 	if _, ok := s.executor.(*GitSnapshotExecutor); ok {
 		capabilities = append(capabilities, GitSnapshotCapability)

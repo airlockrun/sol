@@ -64,6 +64,7 @@ func TestGitSnapshotIgnoresInheritedRepository(t *testing.T) {
 	}
 	workspace := t.TempDir()
 	snapshotTestGit(t, workspace, "init", "-b", "main")
+	snapshotTestGit(t, workspace, "commit", "--allow-empty", "-m", "base")
 	if err := os.WriteFile(filepath.Join(workspace, "source.txt"), []byte("snapshot\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -76,8 +77,8 @@ func TestGitSnapshotIgnoresInheritedRepository(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snapshot.Head != snapshotTestGit(t, workspace, "rev-parse", "HEAD") || snapshotTestGit(t, workspace, "show", "HEAD:source.txt") != "snapshot" {
-		t.Fatal("capture did not commit the independent workspace")
+	if snapshot.Head != snapshotTestGit(t, workspace, "rev-parse", "HEAD") || snapshotTestGit(t, workspace, "status", "--porcelain") != "?? source.txt" {
+		t.Fatal("capture changed the independent workspace")
 	}
 	if got := snapshotTestGit(t, workspace, "config", "user.name"); got != "Snapshot Fixture" {
 		t.Fatalf("global identity not preserved: %s", got)
@@ -164,7 +165,9 @@ func TestGitSnapshotCapturesChangedSourceIntoImmutableVerifiedBundle(t *testing.
 		t.Fatal(err)
 	}
 	clone := filepath.Join(t.TempDir(), "import")
-	snapshotTestGit(t, workspace, "clone", bundle, clone)
+	if err := RestoreGitSnapshot(t.Context(), snapshot, bundle, clone); err != nil {
+		t.Fatal(err)
+	}
 	if got := snapshotTestGit(t, clone, "rev-parse", "HEAD"); got != snapshot.Head {
 		t.Fatal("immutable capture head changed", got, snapshot.Head)
 	}
@@ -190,6 +193,35 @@ func TestGitSnapshotRejectsCancelledCaptureAndPathSelection(t *testing.T) {
 		executor.ArtifactHandler().ServeHTTP(recorder, httptest.NewRequest("GET", path, nil))
 		if recorder.Code != 400 {
 			t.Fatal("artifact handler accepted non-identity path", path, recorder.Code)
+		}
+	}
+}
+
+func TestGitSnapshotArtifactContainment(t *testing.T) {
+	dir, e := snapshotFixture(t, "sha1")
+	id := strings.Repeat("a", 64)
+	writeSnapshotFile(t, dir, id, "unrelated")
+	link := filepath.Join(t.TempDir(), "parent")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	artifacts := e.artifacts
+	e.artifacts = filepath.Join(link, "must-not-exist", "snapshots")
+	if _, err := e.capture(t.Context()); err == nil {
+		t.Fatal("accepted symlinked artifact parent")
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "must-not-exist")); !os.IsNotExist(err) {
+		t.Fatal("capture created a directory in the workspace", err)
+	}
+	if err := os.Symlink(filepath.Join(dir, id), filepath.Join(artifacts, id)); err != nil {
+		t.Fatal(err)
+	}
+	for _, root := range []string{link, artifacts} {
+		e.artifacts = root
+		recorder := httptest.NewRecorder()
+		e.ArtifactHandler().ServeHTTP(recorder, httptest.NewRequest("GET", "/snapshots/"+id, nil))
+		if recorder.Code != 404 || strings.Contains(recorder.Body.String(), "unrelated") {
+			t.Fatalf("served symlink through %s: %d %q", root, recorder.Code, recorder.Body.String())
 		}
 	}
 }
